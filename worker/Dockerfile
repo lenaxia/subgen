@@ -1,22 +1,18 @@
-# Use Debian Bullseye base for FFmpeg 6.x compatibility with PyAV 11.x
-# Note: python:3.11-slim is based on Debian Trixie which has FFmpeg 7.x
-# We need Bullseye (FFmpeg 6.x) for compatibility with faster-whisper's PyAV dependency
-FROM python:3.11-slim-bullseye
+# Use the standard python:3.11 image (current Debian stable).
+# LEGACY NOTE: this was python:3.11-slim-bullseye "for FFmpeg 6.x /
+# PyAV 11.x compatibility" — Bullseye went EOL in Aug 2026 and its apt
+# repos 404 (deb.debian.org stopped serving it), breaking every build.
+# It is no longer needed: requirements.txt pins av==15.1.0, whose PyPI
+# wheels bundle their own FFmpeg libraries, so system libav*-dev is not
+# required; the ffmpeg CLI from Debian stable is only used via
+# subprocess (probes / segment extraction), where any modern version
+# works. Mirrors the CPU image (Dockerfile.system-av, FROM python:3.11).
+FROM python:3.11
 
-# Install all dependencies (build + runtime) in one stage
+# Install runtime dependencies in one stage
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     curl \
-    gcc \
-    g++ \
-    pkg-config \
-    libavformat-dev \
-    libavcodec-dev \
-    libavdevice-dev \
-    libavutil-dev \
-    libavfilter-dev \
-    libswscale-dev \
-    libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
