@@ -83,6 +83,17 @@ class SubtitlePipeline:
         from subtitles.writer import LanguageCode
 
         try:
+            if not hs.has_burned_subtitles(
+                media_path,
+                detect_interval_s=cfg.detect_interval_s,
+                band_start=cfg.band_start,
+                side_margin=cfg.side_margin,
+                detect_min_ratio=cfg.detect_min_ratio,
+            ):
+                logger.info(
+                    "Detection pre-pass found no burned text; falling back to audio transcription"
+                )
+                return "", ""
             segments = extract_hardsub_subtitles(
                 media_path,
                 sample_fps=cfg.sample_fps,

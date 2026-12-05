@@ -7,11 +7,14 @@ covered by the integration suite (synthetic frames -> mkv -> pipeline).
 
 import pytest
 
+from unittest.mock import patch
+
 from subtitles.hardsub import (
     assemble_segments,
     crop_band,
     detect_text_language,
     filter_watermarks,
+    has_burned_subtitles,
     normalize_text,
 )
 
@@ -201,3 +204,109 @@ class TestNoiseCues:
         samples = [(0.0, "episode 5 begins"), (0.5, "episode 5 begins"), (1.0, None)]
         segs = assemble_segments(samples, 0.5, min_text_length=2)
         assert len(segs) == 1
+
+
+class TestDetectionPrePass:
+    """Sparse det-only probe: clean videos skip the minutes-long OCR pass."""
+
+    class _DetEngine:
+        def __init__(self, boxes_every_n=1):
+            self._n = boxes_every_n
+            self.calls = 0
+
+        def text_det(self, band):
+            self.calls += 1
+            if self._n and self.calls % self._n == 0:
+                return ([[0, 0], [10, 0], [10, 10], [0, 10]], 0.0)
+            return ([], 0.0)
+
+    class _FullEngine:
+        """Engines without a standalone det stage (defensive fallback)."""
+
+        def __init__(self, hits=True):
+            self.hits = hits
+
+        def __call__(self, band):
+            if self.hits:
+                return (([[[0, 0], [10, 0], [10, 10], [0, 10]], "x", 0.9],), None)
+            return (None, None)
+
+    def test_text_everywhere_is_hardsubbed(self, tmp_path):
+        # synthetic "video" file: probe loop needs only an openable path;
+        # cv2 opens real videos, so drive the logic via a stubbed capture
+        with _stub_capture(tmp_path, frames=6):
+            engine = self._DetEngine(boxes_every_n=1)
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, ocr=engine) is True
+
+    def test_never_text_skips_extraction(self, tmp_path):
+        with _stub_capture(tmp_path, frames=6):
+            engine = self._DetEngine(boxes_every_n=0)  # never boxes
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, ocr=engine) is False
+
+    def test_ratio_threshold(self, tmp_path):
+        with _stub_capture(tmp_path, frames=32) as _:  # fps 8, interval 1s -> 4 probes
+            engine = self._DetEngine(boxes_every_n=2)  # hits every 2nd probe = 50%
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, detect_min_ratio=0.1, ocr=engine) is True
+        with _stub_capture(tmp_path, frames=32):
+            engine = self._DetEngine(boxes_every_n=2)
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, detect_min_ratio=0.9, ocr=engine) is False
+
+    def test_fallback_engine_without_det_stage(self, tmp_path):
+        with _stub_capture(tmp_path, frames=2):
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, ocr=self._FullEngine(hits=True)) is True
+        with _stub_capture(tmp_path, frames=2):
+            assert has_burned_subtitles(str(tmp_path / "v.mkv"), detect_interval_s=1.0, ocr=self._FullEngine(hits=False)) is False
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _stub_capture(tmp_path, frames=6):
+    """Patch cv2 so has_burned_subtitles sees a synthetic capture."""
+    import numpy as np
+
+    (tmp_path / "v.mkv").write_bytes(b"fake")
+
+    class _FakeCapture:
+        def __init__(self, path):
+            self.i = 0
+            self.frame = np.zeros((72, 576, 3), dtype=np.uint8)
+
+        def isOpened(self):
+            return True
+
+        def get(self, attr):
+            return {1: 8.0, 3: 576.0, 4: 72.0, 7: frames}.get(attr, 0.0)  # FPS/W/H/COUNT
+
+        def read(self):
+            if self.i >= frames:
+                return False, None
+            self.i += 1
+            return True, self.frame
+
+        def release(self):
+            pass
+
+    import sys
+    import types
+
+    shim = types.ModuleType("cv2")
+    shim.CAP_PROP_FPS = 1
+    shim.CAP_PROP_FRAME_WIDTH = 3
+    shim.CAP_PROP_FRAME_HEIGHT = 4
+    shim.CAP_PROP_FRAME_COUNT = 7
+    shim.VideoCapture = lambda path: _FakeCapture(path)
+
+    import subtitles.hardsub as hs
+
+    had_module = "cv2" in sys.modules
+    original = sys.modules.get("cv2")
+    sys.modules["cv2"] = shim
+    try:
+        yield
+    finally:
+        if had_module:
+            sys.modules["cv2"] = original
+        else:
+            sys.modules.pop("cv2", None)

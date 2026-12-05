@@ -279,3 +279,69 @@ def extract_hardsub_subtitles(
         "Hardsub OCR: %d cues from %d samples (%s)", len(segments), len(samples), video_path
     )
     return segments
+
+
+def has_burned_subtitles(
+    video_path: str,
+    detect_interval_s: float = 6.0,
+    band_start: float = 0.78,
+    side_margin: float = 0.05,
+    detect_min_ratio: float = 0.1,
+    ocr=None,
+) -> bool:
+    """Sparse text-presence probe: sample every `detect_interval_s` and run
+    the (cheap) detection model only — boxes in at least `detect_min_ratio`
+    of probe frames mean burned subtitles are likely and the full
+    extraction pass is worth its cost. Clean videos skip it entirely.
+
+    Falls back to a full OCR call per probe frame when the engine does not
+    expose its detection stage.
+    """
+    try:
+        import cv2
+
+        engine = ocr if ocr is not None else get_ocr()
+    except ImportError as e:
+        raise HardsubUnavailable(f"OCR engine unavailable: {e}") from e
+    det = getattr(engine, "text_det", None)
+
+    capture = cv2.VideoCapture(video_path)
+    if not capture.isOpened():
+        raise ValueError(f"cannot open video: {video_path}")
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS) or 24.0
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        step = max(1, int(round(fps * max(detect_interval_s, 0.01))))
+        x0, y0, x1, y1 = crop_band(width, height, band_start, side_margin)
+
+        probes = 0
+        hits = 0
+        index = 0
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if index % step == 0:
+                probes += 1
+                band = frame[y0:y1, x0:x1]
+                if det is not None:
+                    boxes, _elapse = det(band)
+                    # det returns an (N,4,2) ndarray (or None) — bool() on
+                    # a multi-element array raises, so size it explicitly
+                    found = boxes is not None and len(boxes) > 0
+                else:  # defensive: engines without a standalone det stage
+                    result, _elapse = engine(band)
+                    found = bool(result)
+                if found:
+                    hits += 1
+            index += 1
+    finally:
+        capture.release()
+
+    likely = probes > 0 and (hits / probes) >= detect_min_ratio
+    logger.info(
+        "Hardsub detection: %d/%d probe frames with text (%s) -> %s",
+        hits, probes, video_path, likely,
+    )
+    return likely

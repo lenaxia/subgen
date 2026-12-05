@@ -138,6 +138,8 @@ transcribed. The text's language is detected from its script (han →
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HARDSUB_OCR` | `false` | OCR burned-in subtitles when no native subtitle file exists |
+| `HARDSUB_DETECT_INTERVAL` | `6.0` | sparse text-presence probe: seconds between detection samples before committing to the full OCR pass (clean videos skip it entirely) |
+| `HARDSUB_DETECT_MIN_RATIO` | `0.1` | probe frames with detected text needed to classify the media as hardsubbed |
 | `HARDSUB_SAMPLE_FPS` | `2.0` | frame sampling rate for OCR (async job; higher = better cue boundaries) |
 | `HARDSUB_BAND_START` | `0.78` | top of the subtitle band (fraction of frame height) |
 | `HARDSUB_SIDE_MARGIN` | `0.05` | side margins to skip letterboxing/overlays |

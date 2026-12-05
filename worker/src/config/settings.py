@@ -794,6 +794,16 @@ class HardsubConfig(BaseSettings):
         validation_alias=AliasChoices("HARDSUB_MIN_TEXT_LENGTH"),
         description="Minimum characters (punctuation excluded) per cue",
     )
+    detect_interval_s: float = Field(
+        default=6.0,
+        validation_alias=AliasChoices("HARDSUB_DETECT_INTERVAL"),
+        description="Sparse text-presence probe: seconds between detection samples before committing to the full OCR pass",
+    )
+    detect_min_ratio: float = Field(
+        default=0.1,
+        validation_alias=AliasChoices("HARDSUB_DETECT_MIN_RATIO"),
+        description="Probe frames with detected text boxes (fraction) needed to treat the video as hardsubbed",
+    )
     watermark_ratio: float = Field(
         default=0.9,
         validation_alias=AliasChoices("HARDSUB_WATERMARK_RATIO"),
