@@ -148,6 +148,11 @@ transcribed. The text's language is detected from its script (han →
 If OCR recovers nothing (clean video, stylized text the recognizer
 can't read) the pipeline falls back to normal audio transcription.
 
+Known limitations: only the bottom band is scanned — signs hard-coded at
+the TOP of the frame (some anime) are not recovered; and static overlay
+text shown for less than `HARDSUB_WATERMARK_RATIO` of the runtime
+(brief bugs, sponsor cards) survives the watermark filters.
+
 ## Running the Worker
 
 ```bash

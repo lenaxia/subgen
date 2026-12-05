@@ -376,3 +376,102 @@ class TestHardsubNativeStage:
         result = pipeline.run(str(media), ["en"])
         assert result["success"] is True
         assert len(servicer.transcribe_calls) == 1
+
+
+class TestHardsubRestartAndFallback:
+    """Review findings: restarts/retries must reuse the OCR'd native file
+    (the scan is minutes-long), the audio language's TRANSLATION file must
+    never be mistaken for the native, and unexpected OCR failures degrade
+    to transcription instead of failing the task."""
+
+    def _env(self, tmp_path):
+        media = tmp_path / "anime.mkv"
+        media.write_bytes(b"\x00" * 16)
+        cfg = WorkerSettings(
+            whisper=WhisperConfig(model_name="medium"),
+            skip=SkipConfig(),
+            subtitle=SubtitleConfig(),
+            dispatcher=DispatcherConfig(),
+        )
+        cfg.hardsub.enabled = True
+        servicer = FakeServicer(tmp_path, native_lang="en", config=cfg)
+        pipeline = SubtitlePipeline(servicer)
+        return pipeline, servicer, str(media), tmp_path
+
+    def test_restart_reuses_hardsub_native_without_reocr(self, tmp_path, monkeypatch):
+        import dispatcher.pipeline as pl
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+
+        calls = []
+
+        def fake_extract(path, **kw):
+            calls.append(path)
+            return [Segment(start=0.0, end=2.0, text="你好世界")]
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", fake_extract)
+
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = [
+            {"start": 0.0, "end": 2.0, "text": "hi"}
+        ]
+
+        r1 = pipeline.run(media, ["zh", "eng"])
+        assert r1["success"] is True
+        assert len(calls) == 1
+
+        # restart: the hardsub SRT exists — no re-OCR, translation resumes
+        r2 = pipeline.run(media, ["zh", "eng"])
+        assert r2["success"] is True
+        assert len(calls) == 1, "run 2 must not re-OCR"
+        assert r2["outcomes"]["zh"] == "exists (hardsub)"
+        assert "exists" in r2["outcomes"]["eng"]
+
+    def test_translation_file_never_taken_as_native(self, tmp_path, monkeypatch):
+        """Variant bug: run 1 wrote a hardsub zh native + eng translation;
+        run 2 (audio detects en) must still treat zh as the source, not the
+        eng translation file."""
+        import dispatcher.pipeline as pl
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+        calls = []
+
+        def fake_extract(path, **kw):
+            calls.append(path)
+            return [Segment(start=0.0, end=2.0, text="你好世界")]
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", fake_extract)
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = [
+            {"start": 0.0, "end": 2.0, "text": "x"}
+        ]
+
+        r1 = pipeline.run(media, ["zh", "eng"])
+        assert r1["success"] is True
+        r2 = pipeline.run(media, ["zh", "ko"])
+        assert r2["success"] is True
+        # the translation source must be the zh OCR text, not eng output
+        langs = [c.args[1] for c in pipeline.translator.translate_segments.call_args_list]
+        assert langs == ["eng", "ko"], langs
+        assert "en" not in r2["outcomes"], "audio dub must not be treated as native"
+
+    def test_unexpected_ocr_error_falls_through_to_transcription(self, tmp_path, monkeypatch):
+        import dispatcher.pipeline as pl
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+
+        def boom(path, **kw):
+            raise RuntimeError("cv2 error: corrupt frame")
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", boom)
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1, "must degrade to transcription"

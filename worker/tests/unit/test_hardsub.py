@@ -157,3 +157,47 @@ class TestCropBand:
     def test_band_start_zero_is_full_height(self):
         _, y0, _, y1 = crop_band(1000, 500, band_start=0.0, side_margin=0.0)
         assert (y0, y1) == (0, 500)
+
+
+class TestOverlayBoxFilter:
+    """Channel bugs/logos OCR high-confidence and would be prepended to
+    every co-visible dialogue cue — the box-level temporal filter drops
+    boxes that persist across nearly every sampled frame."""
+
+    def test_persistent_box_dropped_dialogue_kept(self):
+        from subtitles.hardsub import _drop_overlay_boxes
+
+        box_samples = []
+        for i in range(10):
+            boxes = ["CHANNEL 5"]
+            if 2 <= i < 5:
+                boxes.append("hello there")
+            box_samples.append((float(i), boxes))
+        filtered = _drop_overlay_boxes(box_samples, watermark_ratio=0.9)
+        for ts, boxes in filtered:
+            assert "CHANNEL 5" not in boxes
+        # dialogue survived
+        assert any("hello there" in b for _, b in filtered)
+
+    def test_normal_dialogue_untouched(self):
+        from subtitles.hardsub import _drop_overlay_boxes
+
+        box_samples = [
+            (0.0, ["line one"]),
+            (0.5, ["line one"]),
+            (1.0, []),
+            (1.5, ["line two"]),
+            (2.0, ["line two"]),
+        ]
+        assert _drop_overlay_boxes(box_samples, watermark_ratio=0.9) == box_samples
+
+
+class TestNoiseCues:
+    def test_numeric_only_cue_dropped(self):
+        samples = [(0.0, "0008"), (0.5, "0008"), (1.0, None)]
+        assert assemble_segments(samples, 0.5, min_text_length=2) == []
+
+    def test_mixed_numeric_alpha_kept(self):
+        samples = [(0.0, "episode 5 begins"), (0.5, "episode 5 begins"), (1.0, None)]
+        segs = assemble_segments(samples, 0.5, min_text_length=2)
+        assert len(segs) == 1

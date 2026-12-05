@@ -77,7 +77,11 @@ def assemble_segments(
 
     for ts, text in samples:
         norm = normalize_text(text) if text else ""
-        if len(norm.replace(" ", "")) < min_text_length:
+        # numeric/symbol-only OCR noise (counters, artifacts) is not
+        # subtitle text — treat it as an empty sample
+        if len(norm.replace(" ", "")) < min_text_length or not any(
+            c.isalpha() for c in norm
+        ):
             flush()
             current_text = None
             current_norm = ""
@@ -167,12 +171,12 @@ def crop_band(
     return (x0, y0, x1, height)
 
 
-def _ocr_band_text(engine, band, min_confidence: float, min_text_length: int) -> Optional[str]:
-    """Best text in one band image, or None. Multi-line cues (OCR returns
-    one box per line) are sorted top-to-bottom and joined."""
+def _ocr_band_boxes(engine, band, min_confidence: float, min_text_length: int) -> List[str]:
+    """OCR box texts in one band image (possibly empty). Multi-line cues
+    come back as one box per line; callers join them top-to-bottom."""
     result, _elapsed = engine(band)
     if not result:
-        return None
+        return []
     lines = []
     for box, text, confidence in result:
         if confidence < min_confidence:
@@ -182,10 +186,38 @@ def _ocr_band_text(engine, band, min_confidence: float, min_text_length: int) ->
         top = min(point[1] for point in box)
         left = min(point[0] for point in box)
         lines.append((top, left, text))
-    if not lines:
-        return None
     lines.sort()
-    return " ".join(text for _, _, text in lines)
+    return [text for _, _, text in lines]
+
+
+def _drop_overlay_boxes(
+    box_samples: List[Tuple[float, List[str]]], watermark_ratio: float
+) -> List[Tuple[float, List[str]]]:
+    """Remove box texts that persist across (nearly) every sampled frame:
+    channel bugs and logos OCR high-confidence and would otherwise be
+    prepended to every co-visible dialogue cue and flow into the LLM
+    prompts. A box counts as an overlay when it appears in at least
+    watermark_ratio of ALL samples — unlike the whole-cue coverage filter,
+    this catches overlays interleaved with dialogue."""
+    total = len(box_samples)
+    if total == 0 or watermark_ratio <= 0:
+        return box_samples
+    counts: dict = {}
+    for _ts, boxes in box_samples:
+        seen = set()
+        for text in boxes:
+            norm = normalize_text(text)
+            if norm and norm not in seen:
+                seen.add(norm)
+                counts[norm] = counts.get(norm, 0) + 1
+    overlays = {t for t, n in counts.items() if n / total >= watermark_ratio}
+    if not overlays:
+        return box_samples
+    filtered = []
+    for ts, boxes in box_samples:
+        kept = [b for b in boxes if normalize_text(b) not in overlays]
+        filtered.append((ts, kept))
+    return filtered
 
 
 def extract_hardsub_subtitles(
@@ -204,9 +236,12 @@ def extract_hardsub_subtitles(
     cues and filters watermarks. Raises HardsubUnavailable when the OCR
     engine is missing; ValueError when the video cannot be opened.
     """
-    import cv2
+    try:
+        import cv2
 
-    engine = ocr if ocr is not None else get_ocr()
+        engine = ocr if ocr is not None else get_ocr()
+    except ImportError as e:  # includes the cv2/libGL packaging case
+        raise HardsubUnavailable(f"OCR engine unavailable: {e}") from e
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
         raise ValueError(f"cannot open video: {video_path}")
@@ -220,7 +255,7 @@ def extract_hardsub_subtitles(
         sample_interval = step / fps
         x0, y0, x1, y1 = crop_band(width, height, band_start, side_margin)
 
-        samples: List[Tuple[float, Optional[str]]] = []
+        box_samples: List[Tuple[float, List[str]]] = []
         index = 0
         while True:
             ok, frame = capture.read()
@@ -228,12 +263,16 @@ def extract_hardsub_subtitles(
                 break
             if index % step == 0:
                 band = frame[y0:y1, x0:x1]
-                text = _ocr_band_text(engine, band, min_confidence, min_text_length)
-                samples.append((index / fps, text))
+                boxes = _ocr_band_boxes(engine, band, min_confidence, min_text_length)
+                box_samples.append((index / fps, boxes))
             index += 1
     finally:
         capture.release()
 
+    box_samples = _drop_overlay_boxes(box_samples, watermark_ratio)
+    samples = [
+        (ts, " ".join(boxes) if boxes else None) for ts, boxes in box_samples
+    ]
     segments = assemble_segments(samples, sample_interval, min_text_length)
     segments = filter_watermarks(segments, duration, watermark_ratio)
     logger.info(

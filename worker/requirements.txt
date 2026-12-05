@@ -43,6 +43,9 @@ opencc-python-reimplemented==0.1.7  # zh hans→t conversion for translated subt
 # Translation pipeline: provider.py calls the self-hosted LLM directly
 requests>=2.31,<3
 # Hardsub (burned-in subtitle) OCR extraction: RapidOCR on onnxruntime
-# (pip-only, no paddle framework). opencv-headless: cv2 without libGL.
+# (pip-only, no paddle framework). NOTE: rapidocr's metadata hard-requires
+# the NON-headless opencv-python; pinning opencv-python-headless alongside
+# makes both builds install and clobber the shared cv2/ dir (the surviving
+# .so then needs libGL). So: let rapidocr pull its opencv-python and
+# provide libgl1 in the Dockerfile instead.
 rapidocr-onnxruntime==1.3.24
-opencv-python-headless==4.10.0.84

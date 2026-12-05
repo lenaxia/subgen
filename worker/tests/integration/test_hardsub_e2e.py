@@ -57,20 +57,32 @@ pytestmark = [
 ]
 
 
-def _render_frames(cues, duration_s):
-    """PIL frames with the active cue's text drawn in the subtitle band."""
-    from PIL import Image, ImageDraw, ImageFont
+_FONT = None
 
-    font = None
-    if os.path.exists(FONT_PATH):
-        font = ImageFont.truetype(FONT_PATH, 28)
+
+def _load_font():
+    """Load (once) and return the test font; skip the module cleanly if
+    the CJK-capable font is not present."""
+    global _FONT
+    if _FONT is None:
+        from PIL import ImageFont
+
+        if not os.path.exists(FONT_PATH):
+            pytest.skip(f"CJK-capable test font not present: {FONT_PATH}")
+        _FONT = ImageFont.truetype(FONT_PATH, 28)
         try:
             # variable font defaults to Thin — subtitle-legible weight
-            font.set_variation_by_name("Bold")
+            _FONT.set_variation_by_name("Bold")
         except Exception:
             pass
-    else:
-        pytest.skip(f"CJK-capable test font not present: {FONT_PATH}")
+    return _FONT
+
+
+def _render_frames(cues, duration_s):
+    """PIL frames with the active cue's text drawn in the subtitle band."""
+    from PIL import Image, ImageDraw
+
+    font = _load_font()
 
     for t in range(int(duration_s * FPS)):
         img = Image.new("RGB", (WIDTH, HEIGHT), (16, 16, 16))
@@ -88,6 +100,7 @@ def _render_frames(cues, duration_s):
 
 def make_video(path, cues, duration_s=4.0):
     """Render frames -> ffmpeg rawvideo -> mkv (mpeg4 codec, no audio)."""
+    _load_font()  # validate before spawning ffmpeg (skip must not leak it)
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24",

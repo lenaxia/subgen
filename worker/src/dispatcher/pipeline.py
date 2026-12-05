@@ -20,7 +20,12 @@ missing targets fail, the task fails (and is requeued up to max_attempts).
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from subtitles.srt_reader import Segment, find_subtitle_for_language, parse_srt
+from subtitles.srt_reader import (
+    Segment,
+    find_hardsub_native,
+    find_subtitle_for_language,
+    parse_srt,
+)
 from subtitles.hardsub import HardsubUnavailable, extract_hardsub_subtitles
 from subtitles.writer import generate_subtitle_path, write_srt
 from translation.glossary import GlossaryGenerator, GlossaryStore
@@ -90,9 +95,13 @@ class SubtitlePipeline:
         except HardsubUnavailable as e:
             logger.warning("Hardsub OCR unavailable, falling back to audio: %s", e)
             return "", ""
-        except ValueError as e:
-            logger.warning("Hardsub OCR skipped: %s", e)
-            return ""
+        except Exception as e:
+            # cv2 errors on corrupt frames, onnxruntime failures, unusable
+            # video — the dub is still transcribable, so degrade instead of
+            # failing the task (the requeue loop would otherwise re-attempt
+            # a full OCR pass every time and land in permanent failure).
+            logger.warning("Hardsub OCR failed (%s); falling back to audio transcription", e)
+            return "", ""
         if not segments:
             logger.info("No burned-in subtitles found; falling back to audio transcription")
             return "", ""
@@ -100,11 +109,13 @@ class SubtitlePipeline:
         # The burned text's language IS the native source language — even
         # when the audio is a dub in a different language.
         lang = hs.detect_text_language(" ".join(s.text for s in segments))
-        model_name = self.config.whisper.model_name if self.config else "medium"
+        # Model slot says "hardsub", not a whisper model name: no ASR model
+        # produced this file, and the distinct name lets restarts/retries
+        # find and reuse it (see find_hardsub_native) without re-OCR.
         out_path = generate_subtitle_path(
             media_path,
             LanguageCode.from_iso_639_1(lang),
-            model_name,
+            "hardsub",
             show_subgen=getattr(self.config.subtitle, "show_subgen_in_filename", True),
             show_model=getattr(self.config.subtitle, "show_model_in_filename", True),
             format="srt",
@@ -149,15 +160,23 @@ class SubtitlePipeline:
             if t and t not in targets:
                 targets.append(t)
 
-        # 1. NATIVE STAGE — an existing subtitle, burned-in text, or ASR
-        native_sub = find_subtitle_for_language(media_path, native) if native else ""
-        if native_sub:
-            outcomes[native] = "exists"
-            logger.info("Native (%s) subtitle exists: %s", native, native_sub)
+        # 1. NATIVE STAGE — precedence: previously OCR'd hardsub native
+        # (reuse: the OCR pass is minutes-long) > audio-language subtitle >
+        # fresh OCR > transcription.
+        hs_lang, hs_path = find_hardsub_native(media_path)
+        if hs_path:
+            native, native_sub = hs_lang, hs_path
+            outcomes[native] = "exists (hardsub)"
+            logger.info("Hardsub native (%s) exists: %s", native, native_sub)
         else:
-            extracted_lang, native_sub = self._maybe_extract_hardsub(media_path, outcomes)
+            native_sub = find_subtitle_for_language(media_path, native) if native else ""
             if native_sub:
-                native = extracted_lang
+                outcomes[native] = "exists"
+                logger.info("Native (%s) subtitle exists: %s", native, native_sub)
+            else:
+                extracted_lang, native_sub = self._maybe_extract_hardsub(media_path, outcomes)
+                if native_sub:
+                    native = extracted_lang
 
         if not native_sub:
             if not native:

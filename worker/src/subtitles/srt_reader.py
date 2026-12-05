@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import List
+from typing import List, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -136,3 +136,28 @@ def find_subtitle_for_language(media_path: str, language: str) -> str:
     except OSError:
         pass
     return ""
+
+
+def find_hardsub_native(media_path: str) -> Tuple[str, str]:
+    """(language, path) of a previously OCR'd hardsub native
+    (<stem>.subgen.hardsub.<code>.srt), or ("", "").
+
+    Hardsub OCR is minutes-long: restarts and translation-failure retries
+    must reuse the extracted file instead of re-scanning the video.
+    """
+    base = os.path.splitext(media_path)[0]
+    directory = os.path.dirname(media_path)
+    stem = os.path.basename(base).lower()
+    try:
+        for name in sorted(os.listdir(directory)):
+            lowered = name.lower()
+            if not lowered.endswith(".srt"):
+                continue
+            if not lowered.startswith(stem + ".subgen.hardsub."):
+                continue
+            code = lowered[: -len(".srt")].rsplit(".", 1)[-1]
+            if code:
+                return code, os.path.join(directory, name)
+    except OSError:
+        pass
+    return "", ""
