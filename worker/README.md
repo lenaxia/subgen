@@ -126,6 +126,28 @@ transcription path because its native output is `.lrc`):
    are never regenerated, and a failed target is isolated — it fails the
    task (retried up to the attempt cap) without discarding its siblings.
 
+### Burned-in (hardsub) subtitles
+
+ASR reads audio — for hardsubbed media it would only capture the dub.
+With `HARDSUB_OCR=true` the pipeline instead OCRs the burned text
+(RapidOCR/onnxruntime, CPU) and feeds the recovered SRT into the standard
+glossary/translation flow as the native source; the dub is never
+transcribed. The text's language is detected from its script (han →
+`zh`, kana → `ja`, hangul → `ko`, …), overriding the audio language.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HARDSUB_OCR` | `false` | OCR burned-in subtitles when no native subtitle file exists |
+| `HARDSUB_SAMPLE_FPS` | `2.0` | frame sampling rate for OCR (async job; higher = better cue boundaries) |
+| `HARDSUB_BAND_START` | `0.78` | top of the subtitle band (fraction of frame height) |
+| `HARDSUB_SIDE_MARGIN` | `0.05` | side margins to skip letterboxing/overlays |
+| `HARDSUB_MIN_CONFIDENCE` | `0.6` | drop OCR boxes below this confidence |
+| `HARDSUB_MIN_TEXT_LENGTH` | `2` | drop sub-word noise |
+| `HARDSUB_WATERMARK_RATIO` | `0.9` | cues covering this much of the runtime are treated as channel marks and dropped |
+
+If OCR recovers nothing (clean video, stylized text the recognizer
+can't read) the pipeline falls back to normal audio transcription.
+
 ## Running the Worker
 
 ```bash

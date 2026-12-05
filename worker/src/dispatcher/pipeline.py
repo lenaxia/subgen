@@ -18,9 +18,10 @@ missing targets fail, the task fails (and is requeued up to max_attempts).
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from subtitles.srt_reader import Segment, find_subtitle_for_language, parse_srt
+from subtitles.hardsub import HardsubUnavailable, extract_hardsub_subtitles
 from subtitles.writer import generate_subtitle_path, write_srt
 from translation.glossary import GlossaryGenerator, GlossaryStore
 from translation.provider import OpenAICompatibleProvider, ProviderError
@@ -41,6 +42,8 @@ class SubtitlePipeline:
             translation_config = getattr(self.config, "translation", None)
         self.tconf = translation_config
         self.provider = None
+        self.translator = None
+        self.generator = None
         if self.tconf is not None and self.tconf.provider == "openai":
             self.provider = OpenAICompatibleProvider(
                 base_url=self.tconf.base_url,
@@ -60,6 +63,60 @@ class SubtitlePipeline:
             global_dir=self.tconf.glossary_dir if self.tconf else ""
         )
 
+    def _maybe_extract_hardsub(self, media_path: str, outcomes: dict) -> Tuple[str, str]:
+        """Burned-in subtitle path: OCR the subtitle band and write the
+        native SRT from the recovered text. Returns (language, srt_path);
+        both empty strings when nothing was recovered — the caller then
+        falls through to audio transcription (the dub), which is the
+        honest fallback when no burned text exists or OCR is unavailable.
+        """
+        cfg = getattr(self.config, "hardsub", None) if self.config else None
+        if cfg is None or not cfg.enabled:
+            return "", ""
+        from subtitles import hardsub as hs
+        from subtitles.writer import generate_subtitle_path, write_srt
+        from subtitles.writer import LanguageCode
+
+        try:
+            segments = extract_hardsub_subtitles(
+                media_path,
+                sample_fps=cfg.sample_fps,
+                band_start=cfg.band_start,
+                side_margin=cfg.side_margin,
+                min_confidence=cfg.min_confidence,
+                min_text_length=cfg.min_text_length,
+                watermark_ratio=cfg.watermark_ratio,
+            )
+        except HardsubUnavailable as e:
+            logger.warning("Hardsub OCR unavailable, falling back to audio: %s", e)
+            return "", ""
+        except ValueError as e:
+            logger.warning("Hardsub OCR skipped: %s", e)
+            return ""
+        if not segments:
+            logger.info("No burned-in subtitles found; falling back to audio transcription")
+            return "", ""
+
+        # The burned text's language IS the native source language — even
+        # when the audio is a dub in a different language.
+        lang = hs.detect_text_language(" ".join(s.text for s in segments))
+        model_name = self.config.whisper.model_name if self.config else "medium"
+        out_path = generate_subtitle_path(
+            media_path,
+            LanguageCode.from_iso_639_1(lang),
+            model_name,
+            show_subgen=getattr(self.config.subtitle, "show_subgen_in_filename", True),
+            show_model=getattr(self.config.subtitle, "show_model_in_filename", True),
+            format="srt",
+            target_language=lang,
+        )
+        write_srt(iter(segments), out_path, append_footer=False)
+        outcomes[lang] = "generated (hardsub OCR)"
+        logger.info(
+            "Hardsub native subtitle (%s): %s — %d cues", lang, out_path, len(segments)
+        )
+        return lang, out_path
+
     # -- entry point -----------------------------------------------------------
 
     def run(self, media_path: str, target_languages: List[str]) -> Dict[str, Any]:
@@ -70,7 +127,10 @@ class SubtitlePipeline:
 
         outcomes: Dict[str, str] = {}
 
-        # 0. native language
+        # 0. audio language (best effort — burned-in text can still provide
+        # the native language when detection fails)
+        native = ""
+        detection_error = ""
         try:
             # Cold worker: the engine has no model until one is loaded
             # (dispatcher mode never starts the gRPC server, so nothing
@@ -81,9 +141,7 @@ class SubtitlePipeline:
             detection = self.servicer.engine.detect_language(media_path, 30, 0)
             native = (detection.language_code or "").lower()
         except Exception as e:
-            return {"success": False, "error": f"language detection failed: {e}"}
-        if not native:
-            return {"success": False, "error": "could not determine audio language"}
+            detection_error = str(e)
 
         targets: List[str] = []
         for t in target_languages or []:
@@ -91,12 +149,21 @@ class SubtitlePipeline:
             if t and t not in targets:
                 targets.append(t)
 
-        # 1. NATIVE STAGE
-        native_sub = find_subtitle_for_language(media_path, native)
+        # 1. NATIVE STAGE — an existing subtitle, burned-in text, or ASR
+        native_sub = find_subtitle_for_language(media_path, native) if native else ""
         if native_sub:
             outcomes[native] = "exists"
             logger.info("Native (%s) subtitle exists: %s", native, native_sub)
         else:
+            extracted_lang, native_sub = self._maybe_extract_hardsub(media_path, outcomes)
+            if native_sub:
+                native = extracted_lang
+
+        if not native_sub:
+            if not native:
+                if detection_error:
+                    return {"success": False, "error": f"language detection failed: {detection_error}"}
+                return {"success": False, "error": "could not determine audio language"}
             request = transcription_pb2.TranscribeRequest(file_path=media_path)
             request.target_languages.append(native)
             try:
