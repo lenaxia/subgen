@@ -20,7 +20,8 @@ def make_provider(responses=None, status=200):
 
     def post(url, headers=None, data=None, timeout=None):
         resp = MagicMock()
-        body = queue.pop(0) if queue else {"choices": [{"message": {"content": "{}"}}]}
+        # exhausted queue -> benign default CONTENT string (not a body dict)
+        body = queue.pop(0) if queue else "{}"
         resp.status_code = status
         resp.json.return_value = {"choices": [{"message": {"content": body}}]}
         resp.text = "err"
@@ -200,3 +201,103 @@ def test_to_traditional_fallback_without_opencc(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", no_opencc)
     assert to_traditional("门") == "门"  # unchanged when OpenCC missing
+
+
+class TestTraditionalTargeting:
+    """M3: only Traditional-Chinese targets get the OpenCC s2t pass.
+    zh-cn / plain zh / zh-hans must stay Simplified; zh-tw, zh-hk, zh-mo,
+    zh-hant and the zho-* forms convert."""
+
+    def test_wants_traditional_matrix(self):
+        from translation.translate import _wants_traditional
+
+        assert _wants_traditional("zh-tw") is True
+        assert _wants_traditional("zho-tw") is True
+        assert _wants_traditional("zh-hk") is True
+        assert _wants_traditional("zh-mo") is True
+        assert _wants_traditional("zh-hant") is True
+        assert _wants_traditional("zh-cn") is False
+        assert _wants_traditional("zh-hans") is False
+        assert _wants_traditional("zh") is False
+        assert _wants_traditional("en") is False
+
+    def test_zhcn_target_stays_simplified(self):
+        translator = SegmentTranslator(
+            provider=MagicMock(), use_opencc=True
+        )
+        translator._translate_batch = MagicMock(
+            return_value=[{"start": 0.0, "end": 1.0, "text": "进入房间"}]
+        )
+        out = translator.translate_segments(
+            [{"start": 0.0, "end": 1.0, "text": "entering the room"}], "zh-cn", Glossary()
+        )
+        assert out[0]["text"] == "进入房间"  # unchanged — no s2t pass
+
+    def test_zhtw_target_converted(self):
+        translator = SegmentTranslator(
+            provider=MagicMock(), use_opencc=True
+        )
+        translator._translate_batch = MagicMock(
+            return_value=[{"start": 0.0, "end": 1.0, "text": "进入房间"}]
+        )
+        out = translator.translate_segments(
+            [{"start": 0.0, "end": 1.0, "text": "entering the room"}], "zh-tw", Glossary()
+        )
+        assert out[0]["text"] == "進入房間"
+
+
+class TestProviderRobustness:
+    """Fence stripping without a newline after the language tag, and
+    segment-count validation with one retranslate on mismatch."""
+
+    def _provider_with(self, responses):
+        provider = MagicMock()
+        provider.chat.side_effect = responses
+        return provider
+
+    def test_code_fence_without_newline_parses(self):
+        from translation.provider import OpenAICompatibleProvider
+
+        p = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
+        assert p._strip_code_fence('```json{"a": 1}```') == '{"a": 1}'
+        assert p._strip_code_fence('```\n{"a": 1}\n```') == '{"a": 1}'
+        assert p._strip_code_fence('{"a": 1}') == '{"a": 1}'
+
+    def test_wrong_segment_count_retries_once_then_succeeds(self):
+        provider, _ = make_provider(responses=['["only one"]', '["eins", "zwei"]'])
+        calls = []
+        original_post = provider._session.post
+
+        def counting_post(*args, **kwargs):
+            calls.append(1)
+            return original_post(*args, **kwargs)
+
+        provider._session.post = counting_post
+        translator = SegmentTranslator(provider=provider, use_opencc=False)
+        out = translator._translate_batch(
+            [
+                {"start": 0.0, "end": 1.0, "text": "one"},
+                {"start": 1.0, "end": 2.0, "text": "two"},
+            ],
+            "de",
+            Glossary(),
+        )
+        assert [seg["text"] for seg in out] == ["eins", "zwei"]
+        assert len(calls) == 2  # bad batch, then the retranslate
+
+    def test_wrong_segment_count_twice_raises(self):
+        provider, _ = make_provider(responses=['["a", "b"]', '["c", "d"]'])  # 2 ≠ 1, twice
+        calls = []
+        original_post = provider._session.post
+
+        def counting_post(*args, **kwargs):
+            calls.append(1)
+            return original_post(*args, **kwargs)
+
+        provider._session.post = counting_post
+        translator = SegmentTranslator(provider=provider, use_opencc=False)
+        with pytest.raises(ProviderError):
+            translator._translate_batch(
+                [{"start": 0.0, "end": 1.0, "text": "one"}], "de", Glossary()
+            )
+        assert len(calls) == 2  # bounded: exactly one retranslate

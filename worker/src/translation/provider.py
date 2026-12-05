@@ -7,9 +7,13 @@ OpenAI, OpenRouter, ...).
 
 import json
 import logging
+import re
 from typing import Optional
 
 import requests
+
+# Opening fence with an optional language tag: ```json, ```JSON5, ``` …
+_FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*")
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +75,10 @@ class OpenAICompatibleProvider:
                         f"LLM endpoint returned {resp.status_code}: {resp.text[:300]}"
                     )
                 content = resp.json()["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise ProviderError(
+                        f"unexpected content type in LLM response: {type(content).__name__}"
+                    )
                 if expect_json:
                     json.loads(self._strip_code_fence(content))
                 return content
@@ -89,11 +97,11 @@ class OpenAICompatibleProvider:
         """Strip markdown code fences some models wrap JSON in."""
         stripped = text.strip()
         if stripped.startswith("```"):
-            first_newline = stripped.find("\n")
-            if first_newline != -1:
-                stripped = stripped[first_newline + 1 :]
-            if stripped.rstrip().endswith("```"):
-                stripped = stripped.rstrip()[:-3]
+            # ```json{...}``` (no newline after the tag) is as common as
+            # the fenced-with-newlines form — strip any language tag.
+            stripped = _FENCE_OPEN_RE.sub("", stripped)
+            if stripped.endswith("```"):
+                stripped = stripped[:-3]
         return stripped.strip()
 
     def chat_json(self, system: str, user: str) -> dict:

@@ -38,6 +38,15 @@ MEDIA_EXTENSIONS = {
     ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".wma", ".aac",
 }
 
+# Files the translation pipeline accepts. Audio is excluded on purpose:
+# audio jobs produce .lrc (no language suffix, different format), so the
+# pipeline's native-first SRT discovery and translation do not apply —
+# they keep the legacy transcription path.
+VIDEO_EXTENSIONS = {
+    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".flv", ".wmv",
+    ".mpg", ".mpeg", ".m2ts", ".ts",
+}
+
 
 class DispatcherAbort(Exception):
     """Stands in for gRPC's context.abort inside the in-process path."""
@@ -140,7 +149,8 @@ class Dispatcher:
 
         if task.task_type == "transcribe" and task.file_path and not task.audio_content:
             targets = task.target_languages or self._config_targets()
-            if targets:
+            is_video = os.path.splitext(task.file_path)[1].lower() in VIDEO_EXTENSIONS
+            if targets and is_video:
                 result = self._run_pipeline(task, targets)
                 if result is None:
                     return

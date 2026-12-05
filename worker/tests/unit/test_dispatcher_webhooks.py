@@ -450,3 +450,25 @@ class TestParityFixes:
         task_id = history[-1]["task"]["id"]
         assert client.get(f"/tasks/{task_id}").json["status"] == "done"
         assert client.get("/tasks/does-not-exist").status_code == 404
+
+
+class TestWebhookTargetLanguages:
+    """Webhook-created tasks must carry the configured target languages so
+    queue persistence (and the pipeline route) reflect the deployment's
+    translation configuration."""
+
+    def test_plex_task_carries_config_targets(self, ctx, config):
+        server, q, _ = ctx
+        config.skip.target_languages = "zh-tw,eng"
+        data, headers = plex_form("library.new", "12345")
+        resp = server.app.test_client().post("/plex", data=data, headers=headers)
+        assert resp.status_code == 200
+        task = q.dequeue()
+        assert task.target_languages == ["zh-tw", "eng"]
+
+    def test_no_targets_means_empty(self, ctx, config):
+        server, q, _ = ctx
+        config.skip.target_languages = ""
+        data, headers = plex_form("library.new", "1")
+        server.app.test_client().post("/plex", data=data, headers=headers)
+        assert q.dequeue().target_languages == []

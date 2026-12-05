@@ -242,16 +242,18 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
         total_segments = 0
 
         try:
-            # Load model
-            model = self.model_manager.load()
-            # Locked assignment — see the comment in Transcribe
-            with self.model_manager.lock():
-                self.engine.model = model
+            # Load model (pinned for the duration of detection — a
+            # concurrent swap parks the old model instead of unloading it
+            # mid-detection)
+            with self.model_manager.use_model() as model:
+                # Locked assignment — see the comment in Transcribe
+                with self.model_manager.lock():
+                    self.engine.model = model
 
-            # Detect audio language first (needed for policy decision)
-            detection_result = self.engine.detect_language(
-                source, sample_length=30, sample_offset=0
-            )
+                # Detect audio language first (needed for policy decision)
+                detection_result = self.engine.detect_language(
+                    source, sample_length=30, sample_offset=0
+                )
             audio_language = (
                 detection_result.language_code.lower() if detection_result.language_code else ""
             )
@@ -304,15 +306,21 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
                     word_timestamps=options.word_timestamps,
                 )
 
-                # Perform transcription
-                result = self.engine.transcribe(
-                    source=source,
-                    task_type=task_type,
-                    force_language=force_language,
-                    options=options_copy,
-                    return_segments=False,
-                    progress_callback=self._update_progress,
-                )
+                # Pin the language-appropriate model for this transcription
+                # (WHISPER_MODEL_OVERRIDES resolves per output language).
+                with self.model_manager.use_model(output_lang_lower) as model:
+                    with self.model_manager.lock():
+                        self.engine.model = model
+
+                    # Perform transcription
+                    result = self.engine.transcribe(
+                        source=source,
+                        task_type=task_type,
+                        force_language=force_language,
+                        options=options_copy,
+                        return_segments=False,
+                        progress_callback=self._update_progress,
+                    )
 
                 if result.success:
                     subtitle_paths.append(result.subtitle_path)
@@ -452,14 +460,14 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
         )
 
         try:
-            # Load model
-            model = self.model_manager.load()
-            # Locked assignment — see the comment in Transcribe
-            with self.model_manager.lock():
-                self.engine.model = model
+            # Load model (pinned for the duration of detection)
+            with self.model_manager.use_model() as model:
+                # Locked assignment — see the comment in Transcribe
+                with self.model_manager.lock():
+                    self.engine.model = model
 
-            # Detect language
-            detection_result = self.engine.detect_language(source, sample_length, sample_offset)
+                # Detect language
+                detection_result = self.engine.detect_language(source, sample_length, sample_offset)
 
             logger.info(f"Language detected: {detection_result.language_code}")
 
@@ -575,16 +583,11 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
         start_time = time.time()
 
         try:
-            # Load model
-            logger.info("Loading Whisper model...")
-            model = self.model_manager.load()
-            # Assignment happens under the manager lock so an unload
-            # callback firing mid-load cannot interleave (see
-            # _on_model_unloaded): the fresh reference is either kept or
-            # written after the callback observed the load.
-            with self.model_manager.lock():
-                self.engine.model = model
-            logger.info("Model loaded successfully")
+            # Model loading happens inside the branches below:
+            # - multi-language mode: _transcribe_multi_language pins the
+            #   language-appropriate model per transcription
+            #   (WHISPER_MODEL_OVERRIDES)
+            # - single-language mode: pinned around engine.transcribe below
 
             # Prepare transcription options
             options = TranscribeOptions(
@@ -651,14 +654,25 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
             self._start_job_tracking(job_id)
 
             try:
-                result = self.engine.transcribe(
-                    source=source,
-                    task_type=task_type,
-                    force_language=request.force_language if request.force_language else None,
-                    options=options,
-                    return_segments=(source_type == "bytes"),
-                    progress_callback=self._update_progress,
-                )
+                # Pin the model for the duration of transcription — a
+                # concurrent swap parks the old model instead of unloading
+                # it mid-job.
+                with self.model_manager.use_model() as model:
+                    # Assignment under the manager lock so an unload
+                    # callback firing mid-load cannot interleave (see
+                    # _on_model_unloaded): the fresh reference is either
+                    # kept or written after the callback observed the load.
+                    with self.model_manager.lock():
+                        self.engine.model = model
+
+                    result = self.engine.transcribe(
+                        source=source,
+                        task_type=task_type,
+                        force_language=request.force_language if request.force_language else None,
+                        options=options,
+                        return_segments=(source_type == "bytes"),
+                        progress_callback=self._update_progress,
+                    )
             finally:
                 self._end_job_tracking()
 

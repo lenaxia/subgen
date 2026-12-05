@@ -9,7 +9,7 @@ Traditional script is guaranteed even if the model slips into simplified.
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from translation.glossary import Glossary
 from translation.provider import OpenAICompatibleProvider, ProviderError
@@ -31,7 +31,15 @@ TRANSLATE_SYSTEM_PROMPT = (
 
 # OpenCC conversion for Chinese targets; imported lazily so the dependency
 # is only required when translating INTO Chinese.
-_ZH_TARGET_PREFIXES = ("zh",)
+_ZH_TARGET_PREFIXES = ("zh", "zho")
+# Only Traditional-Chinese targets get the s2t pass — a plain "zh" or an
+# explicit "zh-cn"/"zh-hans" must stay Simplified.
+_TRADITIONAL_MARKERS = ("-tw", "-hk", "-mo", "-hant")
+
+
+def _wants_traditional(target: str) -> bool:
+    t = target.lower().strip()
+    return t.startswith(_ZH_TARGET_PREFIXES) and any(m in t for m in _TRADITIONAL_MARKERS)
 
 
 def _opencc_available() -> bool:
@@ -90,7 +98,7 @@ class SegmentTranslator:
         translated_all: List[Dict[str, Any]] = []
         for batch in batches:
             translated_all.extend(self._translate_batch(batch, target_lang, glossary))
-        if self.use_opencc and target_lang.lower().startswith(_ZH_TARGET_PREFIXES):
+        if self.use_opencc and _wants_traditional(target_lang):
             for seg in translated_all:
                 seg["text"] = to_traditional(seg["text"])
         return translated_all
@@ -146,14 +154,25 @@ class SegmentTranslator:
     def _ask(self, user: str, expected_count: int) -> List[str]:
         import json
 
-        content = self.provider.chat(TRANSLATE_SYSTEM_PROMPT, user, expect_json=True)
-        parsed = json.loads(self.provider._strip_code_fence(content))
-        if not isinstance(parsed, list) or len(parsed) != expected_count:
-            raise ProviderError(
-                f"Translation returned {len(parsed) if isinstance(parsed, list) else type(parsed).__name__}"
-                f" segments, expected {expected_count}"
+        # LLMs occasionally merge/drop segments in a batch; one retranslate
+        # recovers the common case without re-sending the whole batch loop.
+        last_error: Optional[ProviderError] = None
+        for attempt in (1, 2):
+            content = self.provider.chat(TRANSLATE_SYSTEM_PROMPT, user, expect_json=True)
+            try:
+                parsed = json.loads(self.provider._strip_code_fence(content))
+            except ValueError as e:
+                last_error = ProviderError(f"translation response was not JSON: {e}")
+                logger.warning("Batch parse failed (attempt %d/2): %s", attempt, e)
+                continue
+            if isinstance(parsed, list) and len(parsed) == expected_count:
+                return [str(t) for t in parsed]
+            got = len(parsed) if isinstance(parsed, list) else type(parsed).__name__
+            last_error = ProviderError(
+                f"Translation returned {got} segments, expected {expected_count}"
             )
-        return [str(t) for t in parsed]
+            logger.warning("Batch count mismatch (attempt %d/2): %s", attempt, last_error)
+        raise last_error
 
     def _enforce_glossary(
         self,

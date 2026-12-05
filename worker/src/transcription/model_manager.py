@@ -130,6 +130,13 @@ class ModelManager:
         self._cleanup_timer: Optional[Timer] = None
         self._cleanup_event = Event()
         self._context_depth = 0  # For nested context managers
+        # Usage pinning for model swaps (WHISPER_MODEL_OVERRIDES): jobs
+        # pin the model via acquire_model()/release_model(); a swap with
+        # active users parks the old model and tears it down at the last
+        # release instead of mid-job.
+        self._active_users = 0
+        self._pending_victim: Optional[Any] = None
+        self._pending_victim_name: Optional[str] = None
         # Bumped on every load call; lets a firing cleanup timer detect that
         # the model it was scheduled for was since reloaded/reused, so a
         # stale timer can never unload a model a newer job is using.
@@ -187,15 +194,91 @@ class ModelManager:
         if needed."""
         return self._load_model(self.config.model_for_language(language))
 
+    def acquire_model(self, language: Optional[str] = None) -> Any:
+        """Load (and pin) the language-appropriate model for use; pair
+        with release_model(). While pinned, a concurrent model swap parks
+        the resident model instead of tearing it down mid-job."""
+        model = self._load_model(self.config.model_for_language(language) if language else None)
+        with self._lock:
+            self._active_users += 1
+        return model
+
+    def release_model(self) -> None:
+        """Release one pin taken by acquire_model(). Tearing down a
+        parked (swap victim) model when the last pin drops."""
+        victim = None
+        victim_name = None
+        with self._lock:
+            if self._active_users > 0:
+                self._active_users -= 1
+            if self._active_users == 0 and self._pending_victim is not None:
+                victim = self._pending_victim
+                victim_name = self._pending_victim_name
+                self._pending_victim = None
+                self._pending_victim_name = None
+        if victim is not None:
+            self._teardown_model(victim, victim_name)
+
+    @contextmanager
+    def use_model(self, language: Optional[str] = None):
+        """Context manager: pin the language-appropriate model for the
+        enclosed work. Yields the model instance."""
+        model = self.acquire_model(language)
+        try:
+            yield model
+        finally:
+            self.release_model()
+
+    def _swap_out_resident_locked(self) -> None:
+        """Park or unload the resident model before loading a different
+        one (model swap). Called with the lock held."""
+        if self._model is None:
+            return
+        if self._active_users > 0:
+            # Jobs hold this model mid-transcription: park it. The last
+            # release_model() tears it down — never unload under a user.
+            logger.info(
+                "Model swap: '%s' is in use by %d job(s); deferring its "
+                "teardown until they finish",
+                self._loaded_model_name,
+                self._active_users,
+            )
+            self._pending_victim = self._model
+            self._pending_victim_name = self._loaded_model_name
+            self._model = None
+            self._loaded_model_name = None
+        else:
+            logger.info(
+                "Model swap requested: '%s' is loaded but a different model "
+                "is needed; unloading first",
+                self._loaded_model_name,
+            )
+            self.unload()
+
+    def _teardown_model(self, victim: Any, victim_name: Optional[str]) -> None:
+        """Tear down a parked swap victim: native unload + heavyweight
+        cleanup + stats. Runs OUTSIDE the manager lock and never fires
+        on_unload — the engine may still reference the victim while its
+        last job winds down."""
+        start_time = time.time()
+        logger.info("Releasing parked model '%s'", victim_name)
+        try:
+            victim.model.unload_model()
+        except Exception as e:
+            logger.error(f"Failed to unload model: {e}")
+        del victim
+        self._heavyweight_cleanup(start_time)
+
     def _load_model(self, requested: Optional[str] = None) -> Any:
         """Core load: idempotent per model name; swaps when a different
         model is requested (WHISPER_MODEL_OVERRIDES language switch).
 
-        The swap path unloads the old model first - its heavyweight
-        teardown (gc/malloc_trim) runs outside the lock like any unload,
-        then the new model loads. On CPU-resident deployments a swap costs
-        an unload+load cycle; that is the documented price of per-language
-        model overrides.
+        The swap path tears down the old model before loading the new one
+        — unless jobs still hold it (acquire_model pins), in which case
+        the old model is parked and released by the last release_model()
+        (see _swap_out_resident_locked). On CPU-resident deployments a
+        swap costs an unload+load cycle; that is the documented price of
+        per-language model overrides.
         """
         name = requested or self.config.model_name
         with self._lock:
@@ -211,19 +294,15 @@ class ModelManager:
                 return self._model
 
         if self.is_loaded():
-            logger.info(
-                "Model swap requested: '%s' is loaded but '%s' needed; unloading first",
-                self._loaded_model_name,
-                name,
-            )
-            self.unload()
+            with self._lock:
+                self._swap_out_resident_locked()
 
         with self._lock:
             if self._model is not None:
                 # Another thread loaded while we were unloading; re-evaluate.
                 if self._loaded_model_name == name:
                     return self._model
-                self.unload()
+                self._swap_out_resident_locked()
 
             logger.info(f"Loading Whisper model: {name} on {self.config.device}")
             start_time = time.time()
@@ -307,8 +386,22 @@ class ModelManager:
 
         # ---- lock released: heavyweight cleanup must not block others ----
 
+        self._heavyweight_cleanup(start_time)
+
+        # Notify owners so they can drop stale model references
+        # (e.g. TranscriptionEngine.model) that would otherwise pin
+        # the unloaded model in memory.
+        if self.on_unload is not None:
+            try:
+                self.on_unload()
+            except Exception as e:
+                logger.error(f"on_unload callback failed: {e}")
+
+    def _heavyweight_cleanup(self, start_time: float) -> None:
+        """CUDA cache clear + gc + malloc_trim + cleanup stats. Must run
+        OUTSIDE the manager lock (can take many seconds on a large heap)."""
         try:
-            # Step 2: Clear CUDA cache if using GPU
+            # Clear CUDA cache if using GPU
             if self.config.device.lower() in ("cuda", "gpu") and torch.cuda.is_available():
                 try:
                     torch.cuda.empty_cache()
@@ -316,11 +409,11 @@ class ModelManager:
                 except Exception as e:
                     logger.error(f"Failed to clear CUDA cache: {e}")
 
-            # Step 3: Garbage collection (not on Windows)
+            # Garbage collection (not on Windows)
             if os.name != "nt":
                 gc.collect()
 
-                # Step 4: Return memory to OS (Linux only)
+                # Return memory to OS (Linux only)
                 try:
                     libc = ctypes.CDLL(ctypes.util.find_library("c"))
                     libc.malloc_trim(0)
@@ -340,15 +433,6 @@ class ModelManager:
             f"(total cleanups: {self._cleanup_count}, "
             f"avg time: {self._total_cleanup_time / self._cleanup_count:.2f}s"
         )
-
-        # Notify owners so they can drop stale model references
-        # (e.g. TranscriptionEngine.model) that would otherwise pin
-        # the unloaded model in memory.
-        if self.on_unload is not None:
-            try:
-                self.on_unload()
-            except Exception as e:
-                logger.error(f"on_unload callback failed: {e}")
 
     def schedule_cleanup(self, delay: Optional[int] = None) -> None:
         """

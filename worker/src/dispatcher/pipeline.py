@@ -72,6 +72,12 @@ class SubtitlePipeline:
 
         # 0. native language
         try:
+            # Cold worker: the engine has no model until one is loaded
+            # (dispatcher mode never starts the gRPC server, so nothing
+            # preloads). Mirror the servicer's DetectLanguage prelude.
+            model = self.servicer.model_manager.load()
+            with self.servicer.model_manager.lock():
+                self.servicer.engine.model = model
             detection = self.servicer.engine.detect_language(media_path, 30, 0)
             native = (detection.language_code or "").lower()
         except Exception as e:
@@ -100,6 +106,20 @@ class SubtitlePipeline:
             if not response.success:
                 return {"success": False, "error": f"native transcription failed: {response.error_message}"}
             native_sub = response.subtitle_path
+            if not native_sub:
+                # success=True with no path means the skip checker skipped the
+                # native language (SKIPIFEXTERNALSUB etc.): no source subtitle
+                # exists, so translation cannot proceed. Fail loudly instead of
+                # parse_srt("") retry-looping.
+                return {
+                    "success": False,
+                    "error": (
+                        "native transcription skipped by skip-checker "
+                        "(SKIPIFEXTERNALSUB / SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE / "
+                        "SKIP_AUDIO_LANGUAGES) and no native-language subtitle "
+                        "exists — translation cannot proceed without a source"
+                    ),
+                }
             outcomes[native] = "generated"
             logger.info("Native (%s) subtitle generated: %s", native, native_sub)
 

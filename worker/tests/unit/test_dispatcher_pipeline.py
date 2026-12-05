@@ -7,6 +7,7 @@ real-model E2E lives in tests/integration/.
 
 import json
 import os
+import threading
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -22,11 +23,33 @@ from dispatcher.pipeline import SubtitlePipeline
 from translation.glossary import Glossary
 
 
+class FakeModelManager:
+    """Mirrors the model-manager surface the pipeline uses: load() before
+    detection (cold-worker requirement) + lock(). Counts loads so tests
+    can assert no redundant work on resume."""
+
+    def __init__(self):
+        self.loads = 0
+        self.model = object()
+        self._lock = threading.RLock()
+
+    def load(self):
+        self.loads += 1
+        return self.model
+
+    def load_for_language(self, language=None):
+        return self.model
+
+    def lock(self):
+        return self._lock
+
+
 class FakeServicer:
     """Mimics the servicer surface the pipeline touches: detect_language,
-    Transcribe (writes a real srt), skip_checker, config."""
+    Transcribe (writes a real srt), skip_checker, config, model_manager."""
 
-    def __init__(self, tmp_path, native_lang="zh"):
+    def __init__(self, tmp_path, native_lang="zh", skip_native=False):
+        self.skip_native = skip_native  # M2: skip-checker -> success+empty path
         self.config = WorkerSettings(
             whisper=WhisperConfig(model_name="medium"),
             subtitle=SubtitleConfig(
@@ -37,6 +60,7 @@ class FakeServicer:
         self.tmp_path = str(tmp_path)
         self.native_lang = native_lang
         self.transcribe_calls = []
+        self.model_manager = FakeModelManager()
         self.engine = Mock()
         self.engine.detect_language = Mock(
             return_value=Mock(language_code=self.native_lang)
@@ -60,6 +84,12 @@ class FakeServicer:
         self.transcribe_calls.append(request)
         file_path = request.file_path
         langs = list(request.target_languages) or [self.native_lang]
+        if self.skip_native:
+            return Mock(
+                success=True, subtitle_path="", detected_language=langs[0],
+                error_message="", segment_count=0, duration_seconds=0.0,
+                transcription_time_ms=0, peak_memory_mb=0, segments=[],
+            )
         path = self._write_srt(file_path, langs[0])
         return Mock(
             success=True, subtitle_path=path, detected_language=langs[0],
@@ -197,3 +227,21 @@ class TestNoProviderFallback:
         assert result["success"] is True
         assert "whisper translate" in result["outcomes"]["eng"]
         assert "no translation provider" in result["outcomes"]["ko"]
+
+
+class TestSkipCheckerInteraction:
+    """M2: the skip checker returns success=True with an EMPTY subtitle_path
+    when the native language is skipped (SKIPIFEXTERNALSUB etc.). The
+    pipeline must fail loudly instead of parse_srt("")-retry-looping."""
+
+    def test_skip_checker_skip_fails_loudly(self, tmp_path):
+        media = tmp_path / "movie.mkv"
+        media.write_bytes(b"\x00" * 16)
+        servicer = FakeServicer(tmp_path, skip_native=True)
+        pipeline = SubtitlePipeline(servicer)
+
+        result = pipeline.run(str(media), ["zh", "eng"])
+
+        assert result["success"] is False
+        assert "skip-checker" in result["error"]
+        assert "eng" not in result.get("outcomes", {})  # no translation attempted

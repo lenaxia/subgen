@@ -56,16 +56,69 @@ def parse_srt(path: str) -> List[Segment]:
     return segments
 
 
+# 2-letter query -> ISO-639-2B/2T codes the subtitle files actually carry.
+# The writer names files with to_iso_639_2_b() (movie.subgen.medium.chi.srt
+# for Chinese), so discovery must accept those codes for 2-letter targets.
+_ISO_639_2 = {
+    "en": ("eng",),
+    "zh": ("chi", "zho"),
+    "ja": ("jpn",),
+    "ko": ("kor",),
+    "de": ("deu", "ger"),
+    "fr": ("fra", "fre"),
+    "es": ("spa",),
+    "it": ("ita",),
+    "pt": ("por",),
+    "ru": ("rus",),
+    "ar": ("ara",),
+    "hi": ("hin",),
+    "th": ("tha",),
+    "vi": ("vie",),
+    "nl": ("dut", "nld"),
+    "pl": ("pol",),
+    "tr": ("tur",),
+    "id": ("ind",),
+    "sv": ("swe",),
+    "no": ("nor",),
+    "da": ("dan",),
+    "fi": ("fin",),
+    "cs": ("ces", "cze"),
+    "uk": ("ukr",),
+    "he": ("heb",),
+    "el": ("ell", "gre"),
+    "hu": ("hun",),
+    "ro": ("ron", "rum"),
+}
+
+
+# Reverse: ISO-639-2B/2T code -> 2-letter query equivalent.
+_ISO_639_2_TO_1 = {code: two for two, codes in _ISO_639_2.items() for code in codes}
+
+
+def _language_codes(language: str) -> set:
+    """All filename codes that satisfy a language query: the query itself,
+    its ISO-639-2B/2T equivalents, and — for 3-letter queries — the 2-letter
+    form the servicer normalizes output languages to (eng -> en)."""
+    lang = language.lower().strip()
+    codes = {lang}
+    codes.update(_ISO_639_2.get(lang, ()))
+    if lang in _ISO_639_2_TO_1:
+        codes.add(_ISO_639_2_TO_1[lang])
+    return codes
+
+
 def find_subtitle_for_language(media_path: str, language: str) -> str:
     """Path of an existing subtitle for `language`, or ''.
 
     Matches the same filename conventions the skip checker accepts:
     <base>.<lang>.srt and <base>.subgen.*.<lang>.srt (case-insensitive).
+    `language` may be a 2-letter code; the writer's ISO-639-2B file names
+    (chi/zho for zh, eng for en, ...) match too.
     """
     base = os.path.splitext(media_path)[0]
     directory = os.path.dirname(media_path)
     stem = os.path.basename(base)
-    lang = language.lower()
+    candidates = _language_codes(language)
     try:
         for name in os.listdir(directory):
             lowered = name.lower()
@@ -76,9 +129,9 @@ def find_subtitle_for_language(media_path: str, language: str) -> str:
             # <stem>.<lang>.srt  or  <stem>.subgen.<model>.<lang>.srt
             middle = lowered[len(stem) + 1 :].rsplit(".", 1)[0]
             parts = middle.split(".")
-            if parts and parts[-1] == lang:
+            if parts and parts[-1] in candidates:
                 return os.path.join(directory, name)
-            if middle == lang:
+            if middle in candidates:
                 return os.path.join(directory, name)
     except OSError:
         pass

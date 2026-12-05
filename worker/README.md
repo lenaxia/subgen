@@ -87,6 +87,45 @@ Configuration is managed via environment variables (pydantic-settings):
 
 See `src/config/settings.py` for full list.
 
+### Translation pipeline
+
+Two-goal subtitle handling (video files; audio keeps the plain
+transcription path because its native output is `.lrc`):
+
+1. **Native first** — when the media has no subtitle in its own (detected)
+   language, it is transcribed first. Per-language model overrides let
+   demanding languages use a bigger model:
+
+   | Variable | Default | Description |
+   |----------|---------|-------------|
+   | `WHISPER_MODEL_OVERRIDES` | (empty) | `code:model` pairs, e.g. `zh:large-v3,ja:large-v3` — the resident model is swapped per job; a swap never tears down a model another job is using |
+   | `TARGET_LANGUAGES` | (empty) | comma/pipe-separated output languages, e.g. `zh-tw,eng,ko` |
+
+2. **Glossary-driven translation** — for each missing target language the
+   native subtitle is translated by a self-hosted OpenAI-compatible LLM,
+   preserving segment timing. A glossary first pass extracts names,
+   places, organizations, and genre/topic terms from the transcript and
+   fixes their translations for every target (`<media>.glossary.yml`,
+   persisted and reused across runs).
+
+   | Variable | Default | Description |
+   |----------|---------|-------------|
+   | `TRANSLATION_PROVIDER` | `none` | `openai` (any OpenAI-compatible endpoint) or `none` to disable translation |
+   | `TRANSLATION_BASE_URL` | — | e.g. `http://llm.home:11434/v1` |
+   | `TRANSLATION_MODEL` | — | model name at the endpoint |
+   | `TRANSLATION_API_KEY` | — | optional bearer token |
+   | `TRANSLATION_TIMEOUT` | `300` | per-request timeout (seconds) |
+   | `TRANSLATION_TEMPERATURE` | `0` | keep at 0 for deterministic output |
+   | `TRANSLATION_BATCH_SECONDS` | `45` | source segments batched per LLM call |
+   | `GLOSSARY_DIR` | `/config/glossary` | shared glossary store |
+   | `TRANSLATION_USE_OPENCC` | `true` | Traditional-Chinese post-conversion for `zh-tw`-style targets (`zh-cn` stays Simplified) |
+
+   Without a provider, `eng` targets fall back to Whisper's built-in
+   translate task (English only); other targets are skipped with a logged
+   warning. Runs are idempotent: languages whose subtitle already exists
+   are never regenerated, and a failed target is isolated — it fails the
+   task (retried up to the attempt cap) without discarding its siblings.
+
 ## Running the Worker
 
 ```bash
