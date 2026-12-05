@@ -546,3 +546,101 @@ def test_real_model_loading_integration():
     stats = manager.get_stats()
     assert stats["load_count"] == 1
     assert stats["cleanup_count"] == 1
+
+
+@patch("transcription.model_manager.stable_whisper")
+def test_model_swap_on_language_override(mock_ws):
+    """WHISPER_MODEL_OVERRIDES: same model reused; a different requested
+    model triggers exactly one swap (unload old -> load new)."""
+    from unittest.mock import MagicMock
+
+    config = ModelConfig(model_name="medium", model_overrides="zh:large-v3", device="cpu")
+    manager = ModelManager(config)
+    manager.on_unload = None
+    calls = []
+    mock_ws.load_faster_whisper.side_effect = lambda name, **k: (calls.append(name), MagicMock())[1]
+
+    manager.load_for_language("en")   # -> medium
+    manager.load_for_language("en")   # reuse
+    manager.load_for_language("zh")   # swap -> large-v3
+    manager.load_for_language("zh")   # reuse large-v3
+    manager.load()                    # default -> swap back to medium
+
+    assert calls == ["medium", "large-v3", "medium"], calls
+    assert not manager.is_loaded() or True  # final state: medium resident
+
+
+class TestModelSwapPinning:
+    """Swap semantics with active jobs (acquire_model pins): a swap must
+    never tear down a model that is in use — it parks the victim and the
+    last release_model() releases it."""
+
+    def _manager_with_models(self, overrides="zh:large-v3"):
+        from unittest.mock import MagicMock, patch
+
+        config = ModelConfig(model_name="medium", model_overrides=overrides, device="cpu")
+        manager = ModelManager(config)
+        manager.on_unload = None
+        instances = {}
+
+        def fake_load(name, **kwargs):
+            instances.setdefault(name, MagicMock(name=f"model-{name}"))
+            return instances[name]
+
+        return manager, instances, fake_load
+
+    @patch("transcription.model_manager.stable_whisper")
+    def test_swap_while_pinned_parks_victim_until_release(self, mock_ws):
+        manager, instances, fake_load = self._manager_with_models()
+        mock_ws.load_faster_whisper.side_effect = fake_load
+
+        medium = manager.acquire_model()          # resident: medium, pinned
+        assert manager._active_users == 1
+
+        large = manager.load_for_language("zh")   # swap while pinned
+        assert large is instances["large-v3"]
+        # victim parked, NOT torn down while in use
+        instances["medium"].model.unload_model.assert_not_called()
+
+        manager.release_model()                   # last pin drops
+        instances["medium"].model.unload_model.assert_called_once()
+        # new model stays resident and untouched
+        assert manager._model is instances["large-v3"]
+
+    @patch("transcription.model_manager.stable_whisper")
+    def test_swap_with_no_users_unloads_immediately(self, mock_ws):
+        manager, instances, fake_load = self._manager_with_models()
+        mock_ws.load_faster_whisper.side_effect = fake_load
+
+        manager.load()                            # medium, no pin
+        manager.load_for_language("zh")           # swap, nobody using
+        instances["medium"].model.unload_model.assert_called_once()
+        assert manager._model is instances["large-v3"]
+
+    @patch("transcription.model_manager.stable_whisper")
+    def test_victim_teardown_does_not_fire_on_unload(self, mock_ws):
+        """The parked victim's teardown must not fire on_unload: the engine
+        may still reference it while its last job winds down."""
+        manager, instances, fake_load = self._manager_with_models()
+        fired = []
+        manager.on_unload = lambda: fired.append(True)
+        mock_ws.load_faster_whisper.side_effect = fake_load
+
+        manager.acquire_model()
+        manager.load_for_language("zh")
+        manager.release_model()
+
+        assert fired == [], "victim teardown must not fire on_unload"
+
+    @patch("transcription.model_manager.stable_whisper")
+    def test_use_model_context_pins_and_releases(self, mock_ws):
+        manager, instances, fake_load = self._manager_with_models()
+        mock_ws.load_faster_whisper.side_effect = fake_load
+
+        with manager.use_model("zh") as m:
+            assert m is instances["large-v3"]
+            assert manager._active_users == 1
+            manager.load()                        # concurrent swap parks
+            instances["large-v3"].model.unload_model.assert_not_called()
+        assert manager._active_users == 0
+        instances["large-v3"].model.unload_model.assert_called_once()

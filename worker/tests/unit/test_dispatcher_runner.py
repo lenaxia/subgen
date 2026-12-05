@@ -329,3 +329,26 @@ class TestPoisonedTaskHandling:
         assert entry["status"] == "failed"
         assert "boom" in entry["error"]
         assert d.queue.is_idle()
+
+
+class TestAudioRouting:
+    """Audio files must keep the legacy transcription path: the pipeline's
+    native stage writes SRTs, but audio output is .lrc — routing an audio
+    task into the pipeline would break idempotency and native discovery."""
+
+    def test_audio_file_with_targets_uses_legacy_path(self):
+        d = make_dispatcher()
+        d.servicer.transcribe_response = transcribe_response(success=True)
+        task = Task(file_path="/media/song.mp3", target_languages=("zh", "eng"))
+        d.queue.enqueue(task)
+        d.process(d.queue.dequeue())
+        assert d.queue.history()[-1]["status"] == "done"
+        assert len(d.servicer.transcribe_calls) == 1  # legacy path, no pipeline
+
+    def test_video_file_with_targets_uses_pipeline(self):
+        d = make_dispatcher()
+        d.pipeline.run = Mock(return_value={"success": True, "outcomes": {"zh": "exists"}})
+        task = Task(file_path="/media/movie.mkv", target_languages=("zh", "eng"))
+        d.queue.enqueue(task)
+        d.process(d.queue.dequeue())
+        d.pipeline.run.assert_called_once()

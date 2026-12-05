@@ -238,6 +238,14 @@ class WebhookServer:
             }
         )
 
+    def _config_targets(self) -> list:
+        """Configured translation targets (TARGET_LANGUAGES) for stamping on
+        new tasks, so the queue reflects the deployment's pipeline config."""
+        try:
+            return [t.lower() for t in self.config.skip.get_target_languages()]
+        except Exception:
+            return []
+
     # -- Plex ----------------------------------------------------------------
 
     def handle_plex(self):
@@ -277,6 +285,7 @@ class WebhookServer:
 
         task = Task(
             task_type="transcribe",
+            target_languages=self._config_targets(),
             plex_item_id=rating_key,
             plex_server=d.plex_server,
             plex_token=d.plex_token,
@@ -306,6 +315,7 @@ class WebhookServer:
 
         task = Task(
             task_type="transcribe",
+            target_languages=self._config_targets(),
             jellyfin_item_id=item_id,
             jellyfin_server=d.jellyfin_server,
             jellyfin_token=d.jellyfin_token,
@@ -348,7 +358,11 @@ class WebhookServer:
             return jsonify({"error": f"Path mapping failed: {e}"}), 400
 
         return self._enqueue_or_respond(
-            Task(task_type="transcribe", file_path=mapped), lambda: Response("", status=200)
+            Task(
+                task_type="transcribe",
+                file_path=mapped,
+                target_languages=self._config_targets(),
+            ), lambda: Response("", status=200)
         )
 
     # -- Tautulli ------------------------------------------------------------
@@ -375,7 +389,11 @@ class WebhookServer:
             return jsonify({"error": f"Path mapping failed: {e}"}), 400
 
         return self._enqueue_or_respond(
-            Task(task_type="transcribe", file_path=mapped), lambda: Response("", status=200)
+            Task(
+                task_type="transcribe",
+                file_path=mapped,
+                target_languages=self._config_targets(),
+            ), lambda: Response("", status=200)
         )
 
     # -- ASR (Bazarr-style, blocking) -----------------------------------------
