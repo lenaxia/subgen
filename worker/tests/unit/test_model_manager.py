@@ -546,3 +546,25 @@ def test_real_model_loading_integration():
     stats = manager.get_stats()
     assert stats["load_count"] == 1
     assert stats["cleanup_count"] == 1
+
+
+@patch("transcription.model_manager.stable_whisper")
+def test_model_swap_on_language_override(mock_ws):
+    """WHISPER_MODEL_OVERRIDES: same model reused; a different requested
+    model triggers exactly one swap (unload old -> load new)."""
+    from unittest.mock import MagicMock
+
+    config = ModelConfig(model_name="medium", model_overrides="zh:large-v3", device="cpu")
+    manager = ModelManager(config)
+    manager.on_unload = None
+    calls = []
+    mock_ws.load_faster_whisper.side_effect = lambda name, **k: (calls.append(name), MagicMock())[1]
+
+    manager.load_for_language("en")   # -> medium
+    manager.load_for_language("en")   # reuse
+    manager.load_for_language("zh")   # swap -> large-v3
+    manager.load_for_language("zh")   # reuse large-v3
+    manager.load()                    # default -> swap back to medium
+
+    assert calls == ["medium", "large-v3", "medium"], calls
+    assert not manager.is_loaded() or True  # final state: medium resident

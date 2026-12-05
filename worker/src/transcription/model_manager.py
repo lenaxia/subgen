@@ -63,6 +63,24 @@ class ModelConfig:
     cleanup_delay: int = 30
     clear_vram: bool = True
     unload_on_idle: Optional[bool] = None
+    # Per-language model overrides, "code:model,code:model" (WHISPER_MODEL_OVERRIDES)
+    model_overrides: str = ""
+
+    def model_for_language(self, language: Optional[str]) -> str:
+        """Whisper model for a language: model_overrides match (prefix
+        match) or the default model_name. Mirrors WhisperConfig."""
+        if not language:
+            return self.model_name
+        lang = language.lower().strip()
+        for pair in self.model_overrides.split(","):
+            pair = pair.strip()
+            if not pair or ":" not in pair:
+                continue
+            code, model = pair.split(":", 1)
+            code = code.strip().lower()
+            if code and (lang == code or lang.startswith(code)):
+                return model.strip()
+        return self.model_name
 
 
 class ModelManager:
@@ -107,6 +125,7 @@ class ModelManager:
         """
         self.config = config
         self._model: Optional[Any] = None
+        self._loaded_model_name: Optional[str] = None
         self._lock = RLock()
         self._cleanup_timer: Optional[Timer] = None
         self._cleanup_event = Event()
@@ -142,7 +161,7 @@ class ModelManager:
             return self.config.unload_on_idle
         return self.config.device.lower() in ("cuda", "gpu")
 
-    def load(self) -> Any:
+    def load(self, language: Optional[str] = None) -> Any:
         """
         Load Whisper model if not already loaded.
 
@@ -160,6 +179,25 @@ class ModelManager:
         Thread Safety:
             Safe to call from multiple threads simultaneously.
         """
+        return self._load_model(self.config.model_for_language(language) if language else None)
+
+    def load_for_language(self, language: Optional[str]) -> Any:
+        """Load the model appropriate for a language
+        (WHISPER_MODEL_OVERRIDES), swapping out a different loaded model
+        if needed."""
+        return self._load_model(self.config.model_for_language(language))
+
+    def _load_model(self, requested: Optional[str] = None) -> Any:
+        """Core load: idempotent per model name; swaps when a different
+        model is requested (WHISPER_MODEL_OVERRIDES language switch).
+
+        The swap path unloads the old model first - its heavyweight
+        teardown (gc/malloc_trim) runs outside the lock like any unload,
+        then the new model loads. On CPU-resident deployments a swap costs
+        an unload+load cycle; that is the documented price of per-language
+        model overrides.
+        """
+        name = requested or self.config.model_name
         with self._lock:
             # Any load call means the model is about to be used: a pending
             # idle-unload timer is stale (it would fire mid-job otherwise)
@@ -168,22 +206,38 @@ class ModelManager:
             self.cancel_cleanup()
             self._load_generation += 1
 
-            if self._model is not None:
-                logger.debug("Model already loaded, reusing existing instance")
+            if self._model is not None and self._loaded_model_name == name:
+                logger.debug("Model '%s' already loaded, reusing existing instance", name)
                 return self._model
 
-            logger.info(f"Loading Whisper model: {self.config.model_name} on {self.config.device}")
+        if self.is_loaded():
+            logger.info(
+                "Model swap requested: '%s' is loaded but '%s' needed; unloading first",
+                self._loaded_model_name,
+                name,
+            )
+            self.unload()
+
+        with self._lock:
+            if self._model is not None:
+                # Another thread loaded while we were unloading; re-evaluate.
+                if self._loaded_model_name == name:
+                    return self._model
+                self.unload()
+
+            logger.info(f"Loading Whisper model: {name} on {self.config.device}")
             start_time = time.time()
 
             try:
                 self._model = stable_whisper.load_faster_whisper(
-                    self.config.model_name,
+                    name,
                     download_root=self.config.model_path,
                     device=self.config.device,
                     cpu_threads=self.config.cpu_threads,
                     num_workers=self.config.num_workers,
                     compute_type=self.config.compute_type,
                 )
+                self._loaded_model_name = name
 
                 load_time = time.time() - start_time
                 self._load_count += 1

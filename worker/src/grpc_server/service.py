@@ -89,6 +89,7 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
             cleanup_delay=config.model_lifecycle.cleanup_delay,
             clear_vram=config.model_lifecycle.clear_vram_on_complete,
             unload_on_idle=unload_on_idle,
+            model_overrides=getattr(config.whisper, "model_overrides", ""),
         )
         self.model_manager = ModelManager(model_config)
 

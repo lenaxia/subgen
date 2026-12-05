@@ -16,7 +16,7 @@ import os
 import queue as queue_mod
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import grpc
 
@@ -25,6 +25,7 @@ from dispatcher.mediaserver import JellyfinClient, MediaServerError, PlexClient
 from dispatcher.queue import Task, TaskQueue
 from grpc_server.service import TranscriptionServicer
 from pb import transcription_pb2
+from translation.provider import ProviderError
 from utils.errors import TranscriptionError
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,9 @@ class Dispatcher:
         self.queue = task_queue
         self.max_attempts = max_attempts
         self._context = FakeGrpcContext()
+        from dispatcher.pipeline import SubtitlePipeline
+
+        self.pipeline = SubtitlePipeline(servicer)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
@@ -134,7 +138,17 @@ class Dispatcher:
             self._process_detect_language(task)
             return
 
-        result = self._transcribe(task)
+        if task.task_type == "transcribe" and task.file_path and not task.audio_content:
+            targets = task.target_languages or self._config_targets()
+            if targets:
+                result = self._run_pipeline(task, targets)
+                if result is None:
+                    return
+            else:
+                # No target languages configured: plain transcription path
+                result = self._transcribe(task)
+        else:
+            result = self._transcribe(task)
         if result is None:
             return  # failure already handled (requeue or mark_failed)
 
@@ -149,6 +163,23 @@ class Dispatcher:
             self._refresh_metadata(task)
         else:
             self._fail_or_requeue(task, result.get("error", "transcription failed"))
+
+    def _config_targets(self) -> List[str]:
+        try:
+            return [t.lower() for t in self.config.skip.get_target_languages()]
+        except Exception:
+            return []
+
+    def _run_pipeline(self, task: Task, targets: List[str]) -> Optional[Dict[str, Any]]:
+        """Full pipeline: native-first + glossary + per-target translation."""
+        try:
+            return self.pipeline.run(task.file_path, targets)
+        except ProviderError as e:
+            self._fail_or_requeue(task, f"translation provider error: {e}")
+            return None
+        except Exception as e:
+            self._fail_or_requeue(task, f"pipeline error: {e}")
+            return None
 
     # -- task execution ------------------------------------------------------
 

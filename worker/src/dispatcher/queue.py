@@ -82,6 +82,7 @@ class Task:
     file_path: str = ""  # resolved media path ("" for plex/jellyfin until dispatch)
     transcription_type: str = "transcribe"  # transcribe | translate
     force_language: str = ""
+    target_languages: List[str] = field(default_factory=list)  # pipeline targets
 
     # Media-server resolution metadata (Plex/Jellyfin tasks start without a path)
     plex_item_id: str = ""
@@ -127,6 +128,7 @@ class Task:
             "file_path": self.file_path,
             "transcription_type": self.transcription_type,
             "force_language": self.force_language,
+            "target_languages": list(self.target_languages),
             "plex_item_id": self.plex_item_id,
             "plex_server": self.plex_server,
             "plex_token": self.plex_token,
@@ -147,6 +149,7 @@ class Task:
             file_path=data.get("file_path", ""),
             transcription_type=data.get("transcription_type", "transcribe"),
             force_language=data.get("force_language", ""),
+            target_languages=list(data.get("target_languages", [])),
             plex_item_id=data.get("plex_item_id", ""),
             plex_server=data.get("plex_server", ""),
             plex_token=data.get("plex_token", ""),

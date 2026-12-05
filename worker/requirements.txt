@@ -39,3 +39,4 @@ structlog==24.1.0
 
 # Utilities
 numpy==1.26.3
+opencc-python-reimplemented==0.1.7  # zh hans→t conversion for translated subtitles

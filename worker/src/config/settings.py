@@ -121,6 +121,30 @@ class WhisperConfig(BaseSettings):
         default=Path("./models"),
         description="Path to model storage",
     )
+    model_overrides: str = Field(
+        default="",
+        validation_alias=AliasChoices("WHISPER_MODEL_OVERRIDES"),
+        description='Per-language model overrides, comma-separated "lang:model" pairs '
+        '(e.g. "zh:large-v3,ja:large-v3"). Languages not listed use model_name. '
+        "Note: on CPU-resident deployments a differing override forces a model "
+        "swap for that job (unload + load).",
+    )
+
+    def model_for_language(self, language: str) -> str:
+        """Whisper model for a language: model_overrides match (2-letter
+        prefix-insensitive) or the default model_name."""
+        if not language:
+            return self.model_name
+        lang = language.lower().strip()
+        for pair in self.model_overrides.split(","):
+            pair = pair.strip()
+            if not pair or ":" not in pair:
+                continue
+            code, model = pair.split(":", 1)
+            code = code.strip().lower()
+            if code and (lang == code or lang.startswith(code)):
+                return model.strip()
+        return self.model_name
 
     @field_validator("device")
     @classmethod
@@ -634,6 +658,94 @@ class DispatcherConfig(BaseSettings):
         return self
 
 
+class TranslationConfig(BaseSettings):
+    """Subtitle translation pipeline configuration (self-hosted LLM).
+
+    The pipeline: native transcription first, then a glossary-generation
+    first pass over the transcript, then per-target translation with the
+    glossary injected as binding term mappings.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="allow",
+        populate_by_name=True,
+    )
+
+    provider: str = Field(
+        default="none",
+        validation_alias=AliasChoices("TRANSLATION_PROVIDER"),
+        description="Translation provider: 'none' (no translation stage; non-English targets logged and skipped) or 'openai' (any OpenAI-compatible endpoint)",
+    )
+    base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("TRANSLATION_BASE_URL"),
+        description="OpenAI-compatible base URL, e.g. http://ollama.media.svc:11434/v1",
+    )
+    model: str = Field(
+        default="",
+        validation_alias=AliasChoices("TRANSLATION_MODEL"),
+        description="Chat model name at the endpoint, e.g. qwen2.5:14b",
+    )
+    api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("TRANSLATION_API_KEY"),
+        description="API key (optional for self-hosted endpoints)",
+    )
+    timeout: int = Field(
+        default=300,
+        validation_alias=AliasChoices("TRANSLATION_TIMEOUT"),
+        ge=5,
+        description="Seconds per LLM call before failing the stage",
+    )
+    temperature: float = Field(
+        default=0.0,
+        validation_alias=AliasChoices("TRANSLATION_TEMPERATURE"),
+        ge=0.0,
+        le=2.0,
+        description="LLM sampling temperature (0 = deterministic)",
+    )
+    batch_seconds: int = Field(
+        default=45,
+        validation_alias=AliasChoices("TRANSLATION_BATCH_SECONDS"),
+        ge=10,
+        le=300,
+        description="Approximate seconds of subtitle text per translation batch (context windowing)",
+    )
+    glossary_dir: str = Field(
+        default="/config/glossary",
+        validation_alias=AliasChoices("GLOSSARY_DIR"),
+        description="Directory of global/show-level glossary YAML files merged into per-media glossaries",
+    )
+    use_opencc: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("TRANSLATION_USE_OPENCC"),
+        description="Convert zh outputs hans→t (Traditional) with OpenCC as a post-pass",
+    )
+    max_retranslate: int = Field(
+        default=2,
+        validation_alias=AliasChoices("TRANSLATION_MAX_RETRANSLATE"),
+        ge=0,
+        le=5,
+        description="Max glossary-violation re-translate passes per batch",
+    )
+
+    @model_validator(mode="after")
+    def validate_translation_config(self) -> "TranslationConfig":
+        if self.provider == "openai" and not self.base_url:
+            raise ValueError(
+                "TRANSLATION_BASE_URL is required when TRANSLATION_PROVIDER=openai"
+            )
+        if self.provider == "openai" and not self.model:
+            raise ValueError(
+                "TRANSLATION_MODEL is required when TRANSLATION_PROVIDER=openai"
+            )
+        return self
+
+
 class WorkerSettings(BaseSettings):
     """Master configuration for Python transcription worker."""
 
@@ -661,6 +773,7 @@ class WorkerSettings(BaseSettings):
     skip: SkipConfig = Field(default_factory=SkipConfig)
     model_lifecycle: ModelLifecycleConfig = Field(default_factory=ModelLifecycleConfig)
     dispatcher: DispatcherConfig = Field(default_factory=DispatcherConfig)
+    translation: TranslationConfig = Field(default_factory=TranslationConfig)
 
     def to_yaml(self, file_path: Path) -> None:
         """Save configuration to YAML file."""
