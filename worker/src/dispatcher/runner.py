@@ -82,6 +82,7 @@ class Dispatcher:
         from dispatcher.pipeline import SubtitlePipeline
 
         self.pipeline = SubtitlePipeline(servicer)
+        self._start_time = time.time()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
@@ -367,6 +368,9 @@ class Dispatcher:
         if isinstance(folders, str):
             folders = [f.strip() for f in folders.split("|") if f.strip()]
         limit = self.config.dispatcher.batch_scan_limit
+        # BACKFILL=false: only files newer than dispatcher startup are
+        # candidates — the pre-existing library is never enqueued.
+        cutoff = None if self.config.dispatcher.backfill else self._start_time
         queued = 0
         for folder in folders:
             if not os.path.isdir(folder):
@@ -382,6 +386,12 @@ class Dispatcher:
                     path = os.path.join(root, name)
                     if self._has_generated_subtitle(path):
                         continue
+                    if cutoff is not None:
+                        try:
+                            if os.path.getmtime(path) <= cutoff:
+                                continue
+                        except OSError:
+                            continue
                     try:
                         self.queue.enqueue(Task(file_path=path))
                         queued += 1

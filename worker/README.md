@@ -84,6 +84,7 @@ Configuration is managed via environment variables (pydantic-settings):
 | `DEVICE` | cpu | Device for inference (cpu/cuda) |
 | `MEMORY_THRESHOLD_MB` | 3000 | Memory threshold for model unload |
 | `MODEL_CLEANUP_DELAY` | 30 | Seconds before unloading model |
+| `BACKFILL` | `true` | when `false`, scans (startup + monitor) only enqueue files newer than dispatcher startup — the pre-existing library is never processed |
 
 See `src/config/settings.py` for full list.
 

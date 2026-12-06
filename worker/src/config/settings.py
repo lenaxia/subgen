@@ -626,6 +626,17 @@ class DispatcherConfig(BaseSettings):
         validation_alias=AliasChoices("TRANSCRIBE_FOLDERS"),
         description="Pipe-separated folders to monitor/scan",
     )
+    backfill: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("BACKFILL", "BACKFILL_ENABLED"),
+        description=(
+            "Whether scans (startup + monitor) may enqueue PRE-EXISTING "
+            "library files. false = only files that appear after dispatcher "
+            "startup are scanned (new arrivals via webhooks or rescan); the "
+            "existing library is never backfilled. Files with a generated "
+            "subtitle are always skipped by the scan either way."
+        ),
+    )
     scan_on_startup: bool = Field(
         default=True,
         validation_alias=AliasChoices("SCAN_ON_STARTUP"),

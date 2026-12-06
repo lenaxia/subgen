@@ -352,3 +352,53 @@ class TestAudioRouting:
         d.queue.enqueue(task)
         d.process(d.queue.dequeue())
         d.pipeline.run.assert_called_once()
+
+
+class TestBackfill:
+    """BACKFILL=false limits scans (startup + monitor) to files that
+    appeared after dispatcher startup: the pre-existing library is never
+    enqueued — webhooks handle new arrivals."""
+
+    def _make_library(self, tmp_path, old_names, new_names):
+        import os
+        import time as _t
+
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        for name in old_names + new_names:
+            (lib / name).write_bytes(b"x")
+        old_ts = _t.time() - 86400
+        new_ts = _t.time() + 5
+        for name in old_names:
+            os.utime(lib / name, (old_ts, old_ts))
+        for name in new_names:
+            os.utime(lib / name, (new_ts, new_ts))
+        return str(lib)
+
+    def _dispatcher_with_start(self, backfill):
+        from dispatcher.runner import Dispatcher
+
+        d = make_dispatcher()
+        d.config.dispatcher.backfill = backfill
+        # simulate: dispatcher started "now"; old files predate, new files postdate
+        d._start_time = time.time()
+        return d
+
+    def test_backfill_true_enqueues_preexisting_files(self, tmp_path):
+        lib = self._make_library(tmp_path, ["old.mkv"], ["new.mkv"])
+        d = self._dispatcher_with_start(backfill=True)
+        queued = d.scan(lib)
+        assert queued == 2
+
+    def test_backfill_false_skips_preexisting_files(self, tmp_path):
+        lib = self._make_library(tmp_path, ["old.mkv"], ["new.mkv"])
+        d = self._dispatcher_with_start(backfill=False)
+        queued = d.scan(lib)
+        assert queued == 1
+        assert d.queue.dequeue().file_path.endswith("new.mkv")
+
+    def test_backfill_false_startup_scan_also_filtered(self, tmp_path):
+        """run_monitor's startup scan honors the same cutoff."""
+        lib = self._make_library(tmp_path, ["old.mkv"], [])
+        d = self._dispatcher_with_start(backfill=False)
+        assert d.scan(lib) == 0
