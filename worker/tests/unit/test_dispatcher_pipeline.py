@@ -48,15 +48,17 @@ class FakeServicer:
     """Mimics the servicer surface the pipeline touches: detect_language,
     Transcribe (writes a real srt), skip_checker, config, model_manager."""
 
-    def __init__(self, tmp_path, native_lang="zh", skip_native=False):
+    def __init__(self, tmp_path, native_lang="zh", skip_native=False, config=None):
         self.skip_native = skip_native  # M2: skip-checker -> success+empty path
-        self.config = WorkerSettings(
-            whisper=WhisperConfig(model_name="medium"),
-            subtitle=SubtitleConfig(
-                show_subgen_in_filename=True, show_model_in_filename=True
-            ),
-            skip=SkipConfig(skip_if_target_subtitles_exist=True),
-        )
+        if config is None:
+            config = WorkerSettings(
+                whisper=WhisperConfig(model_name="medium"),
+                subtitle=SubtitleConfig(
+                    show_subgen_in_filename=True, show_model_in_filename=True
+                ),
+                skip=SkipConfig(skip_if_target_subtitles_exist=True),
+            )
+        self.config = config
         self.tmp_path = str(tmp_path)
         self.native_lang = native_lang
         self.transcribe_calls = []
@@ -245,3 +247,240 @@ class TestSkipCheckerInteraction:
         assert result["success"] is False
         assert "skip-checker" in result["error"]
         assert "eng" not in result.get("outcomes", {})  # no translation attempted
+
+
+@pytest.fixture
+def hardsub_env(tmp_path):
+    media = tmp_path / "anime.mkv"
+    media.write_bytes(b"\x00" * 16)
+    cfg = WorkerSettings(
+        whisper=WhisperConfig(model_name="medium"),
+        skip=SkipConfig(),
+        subtitle=SubtitleConfig(),
+        dispatcher=DispatcherConfig(),
+    )
+    cfg.hardsub.enabled = True
+    servicer = FakeServicer(tmp_path, native_lang="en", config=cfg)
+    pipeline = SubtitlePipeline(servicer)
+    return pipeline, servicer, str(media), tmp_path
+
+
+class TestHardsubNativeStage:
+    """Burned-in subtitles: OCR extraction replaces audio transcription as
+    the native source, so the dub is never transcribed and translation
+    proceeds from the burned text."""
+
+    @staticmethod
+    def _stub_extract(monkeypatch, segments, detection=True):
+        import dispatcher.pipeline as pl
+
+        calls = []
+        import subtitles.hardsub as hs
+
+        monkeypatch.setattr(hs, "has_burned_subtitles", lambda path, **k: detection)
+
+        def fake_extract(media_path, **kwargs):
+            calls.append(media_path)
+            return list(segments)
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", fake_extract)
+        return calls
+
+    @staticmethod
+    def _stub_translation(pipeline, translated):
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = list(translated)
+
+    def test_ocr_text_becomes_native_and_translates(self, hardsub_env, monkeypatch):
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = hardsub_env
+        segs = [
+            Segment(start=0.0, end=2.0, text="你好世界"),
+            Segment(start=2.0, end=4.0, text="再見"),
+        ]
+        TestHardsubNativeStage._stub_extract(monkeypatch, segs)
+        self._stub_translation(pipeline, [{"start": 0.0, "end": 2.0, "text": "hello world"}])
+
+        result = pipeline.run(media, ["zh", "eng"])
+
+        assert result["success"] is True
+        assert result["outcomes"]["zh"].startswith("generated (hardsub OCR)")
+        # translation source = the OCR'd segments, not any transcription
+        assert [s["text"] for s in pipeline.translator.translate_segments.call_args[0][0]] == [
+            "你好世界", "再見"
+        ]
+        # native srt written with the TEXT language, discoverable
+        from subtitles.srt_reader import find_subtitle_for_language
+
+        assert find_subtitle_for_language(media, "zh")
+        assert servicer.transcribe_calls == []  # the dub was never transcribed
+
+    def test_ocr_language_wins_over_dub_language(self, hardsub_env, monkeypatch):
+        """Audio detects the dub ('en') but the burned text is zh — the
+        native source must be the burned text's language."""
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = hardsub_env
+        TestHardsubNativeStage._stub_extract(monkeypatch, [Segment(start=0.0, end=2.0, text="你好世界")])
+        self._stub_translation(pipeline, [{"start": 0.0, "end": 2.0, "text": "hello"}])
+        result = pipeline.run(media, ["zh", "eng"])
+        assert result["success"] is True
+        assert "zh" in result["outcomes"] and "generated (hardsub OCR)" in result["outcomes"]["zh"]
+        assert servicer.transcribe_calls == []
+
+    def test_no_ocr_text_falls_through_to_transcription(self, hardsub_env, monkeypatch):
+        pipeline, servicer, media, tmp = hardsub_env
+        TestHardsubNativeStage._stub_extract(monkeypatch, [])
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1  # transcription path
+
+    def test_ocr_unavailable_falls_through_to_transcription(self, hardsub_env, monkeypatch):
+        import dispatcher.pipeline as pl
+
+        pipeline, servicer, media, tmp = hardsub_env
+
+        def raise_unavailable(media_path, **kwargs):
+            raise pl.HardsubUnavailable("rapidocr missing")
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", raise_unavailable)
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1
+
+    def test_detection_failure_recovered_by_ocr(self, hardsub_env, monkeypatch):
+        """Audio detection fails; the burned text still provides the
+        native language and the pipeline completes."""
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = hardsub_env
+        servicer.engine.detect_language = Mock(side_effect=RuntimeError("boom"))
+        TestHardsubNativeStage._stub_extract(monkeypatch, [Segment(start=0.0, end=2.0, text="你好世界")])
+        self._stub_translation(pipeline, [{"start": 0.0, "end": 2.0, "text": "hello"}])
+        result = pipeline.run(media, ["zh", "eng"])
+        assert result["success"] is True
+        assert "zh" in result["outcomes"]
+
+    def test_disabled_leaves_behavior_unchanged(self, tmp_path):
+        media = tmp_path / "movie.mkv"
+        media.write_bytes(b"\x00" * 16)
+        cfg = WorkerSettings(
+            whisper=WhisperConfig(model_name="medium"),
+            skip=SkipConfig(),
+            subtitle=SubtitleConfig(),
+            dispatcher=DispatcherConfig(),
+        )
+        cfg.hardsub.enabled = False
+        servicer = FakeServicer(tmp_path, native_lang="en", config=cfg)
+        pipeline = SubtitlePipeline(servicer)
+        result = pipeline.run(str(media), ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1
+
+
+class TestHardsubRestartAndFallback:
+    """Review findings: restarts/retries must reuse the OCR'd native file
+    (the scan is minutes-long), the audio language's TRANSLATION file must
+    never be mistaken for the native, and unexpected OCR failures degrade
+    to transcription instead of failing the task."""
+
+    def _env(self, tmp_path):
+        media = tmp_path / "anime.mkv"
+        media.write_bytes(b"\x00" * 16)
+        cfg = WorkerSettings(
+            whisper=WhisperConfig(model_name="medium"),
+            skip=SkipConfig(),
+            subtitle=SubtitleConfig(),
+            dispatcher=DispatcherConfig(),
+        )
+        cfg.hardsub.enabled = True
+        servicer = FakeServicer(tmp_path, native_lang="en", config=cfg)
+        pipeline = SubtitlePipeline(servicer)
+        return pipeline, servicer, str(media), tmp_path
+
+    def test_restart_reuses_hardsub_native_without_reocr(self, tmp_path, monkeypatch):
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+
+        calls = TestHardsubNativeStage._stub_extract(
+            monkeypatch, [Segment(start=0.0, end=2.0, text="你好世界")]
+        )
+
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = [
+            {"start": 0.0, "end": 2.0, "text": "hi"}
+        ]
+
+        r1 = pipeline.run(media, ["zh", "eng"])
+        assert r1["success"] is True
+        assert len(calls) == 1
+
+        # restart: the hardsub SRT exists — no re-OCR, translation resumes
+        r2 = pipeline.run(media, ["zh", "eng"])
+        assert r2["success"] is True
+        assert len(calls) == 1, "run 2 must not re-OCR"
+        assert r2["outcomes"]["zh"] == "exists (hardsub)"
+        assert "exists" in r2["outcomes"]["eng"]
+
+    def test_translation_file_never_taken_as_native(self, tmp_path, monkeypatch):
+        """Variant bug: run 1 wrote a hardsub zh native + eng translation;
+        run 2 (audio detects en) must still treat zh as the source, not the
+        eng translation file."""
+        import dispatcher.pipeline as pl
+        from subtitles.srt_reader import Segment
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+        calls = TestHardsubNativeStage._stub_extract(
+            monkeypatch, [Segment(start=0.0, end=2.0, text="你好世界")]
+        )
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = [
+            {"start": 0.0, "end": 2.0, "text": "x"}
+        ]
+
+        r1 = pipeline.run(media, ["zh", "eng"])
+        assert r1["success"] is True
+        r2 = pipeline.run(media, ["zh", "ko"])
+        assert r2["success"] is True
+        # the translation source must be the zh OCR text, not eng output
+        langs = [c.args[1] for c in pipeline.translator.translate_segments.call_args_list]
+        assert langs == ["eng", "ko"], langs
+        assert "en" not in r2["outcomes"], "audio dub must not be treated as native"
+
+    def test_unexpected_ocr_error_falls_through_to_transcription(self, tmp_path, monkeypatch):
+        import dispatcher.pipeline as pl
+        import subtitles.hardsub as hs
+
+        pipeline, servicer, media, tmp = self._env(tmp_path)
+
+        monkeypatch.setattr(hs, "has_burned_subtitles", lambda path, **kw: True)
+
+        def boom(path, **kw):
+            raise RuntimeError("cv2 error: corrupt frame")
+
+        monkeypatch.setattr(pl, "extract_hardsub_subtitles", boom)
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1, "must degrade to transcription"
+
+
+    def test_clean_video_skips_ocr(self, hardsub_env, monkeypatch):
+        """Sparse det-only pre-pass: clean videos (no burned text detected)
+        skip the minutes-long OCR pass and go straight to transcription."""
+        pipeline, servicer, media, tmp = hardsub_env
+        calls = TestHardsubNativeStage._stub_extract(monkeypatch, [], detection=False)
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert len(servicer.transcribe_calls) == 1  # transcription, not OCR
+        assert calls == [], "the gate must prevent extraction entirely"

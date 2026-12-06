@@ -746,6 +746,71 @@ class TranslationConfig(BaseSettings):
         return self
 
 
+class HardsubConfig(BaseSettings):
+    """Burned-in (hardsub) subtitle OCR extraction.
+
+    ASR cannot recover burned-in text (it reads audio — usually the dub),
+    so hardsubbed media is OCR'd: frames are sampled, the subtitle band is
+    cropped and OCR'd (RapidOCR/onnxruntime), and the resulting SRT feeds
+    the standard pipeline (glossary -> translation) as the native source.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="allow",
+        populate_by_name=True,
+    )
+
+    enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("HARDSUB_OCR"),
+        description="Enable burned-in subtitle OCR extraction (requires rapidocr-onnxruntime)",
+    )
+    sample_fps: float = Field(
+        default=2.0,
+        validation_alias=AliasChoices("HARDSUB_SAMPLE_FPS"),
+        description="Frame sampling rate for OCR (frames/sec)",
+    )
+    band_start: float = Field(
+        default=0.78,
+        validation_alias=AliasChoices("HARDSUB_BAND_START"),
+        description="Top of the subtitle band as a fraction of frame height",
+    )
+    side_margin: float = Field(
+        default=0.05,
+        validation_alias=AliasChoices("HARDSUB_SIDE_MARGIN"),
+        description="Fraction of frame width cropped from each side",
+    )
+    min_confidence: float = Field(
+        default=0.6,
+        validation_alias=AliasChoices("HARDSUB_MIN_CONFIDENCE"),
+        description="Minimum OCR confidence for text to count",
+    )
+    min_text_length: int = Field(
+        default=2,
+        validation_alias=AliasChoices("HARDSUB_MIN_TEXT_LENGTH"),
+        description="Minimum characters (punctuation excluded) per cue",
+    )
+    detect_interval_s: float = Field(
+        default=6.0,
+        validation_alias=AliasChoices("HARDSUB_DETECT_INTERVAL"),
+        description="Sparse text-presence probe: seconds between detection samples before committing to the full OCR pass",
+    )
+    detect_min_ratio: float = Field(
+        default=0.1,
+        validation_alias=AliasChoices("HARDSUB_DETECT_MIN_RATIO"),
+        description="Probe frames with detected text boxes (fraction) needed to treat the video as hardsubbed",
+    )
+    watermark_ratio: float = Field(
+        default=0.9,
+        validation_alias=AliasChoices("HARDSUB_WATERMARK_RATIO"),
+        description="Cues covering more than this fraction of the video are dropped as watermarks",
+    )
+
+
 class WorkerSettings(BaseSettings):
     """Master configuration for Python transcription worker."""
 
@@ -774,6 +839,7 @@ class WorkerSettings(BaseSettings):
     model_lifecycle: ModelLifecycleConfig = Field(default_factory=ModelLifecycleConfig)
     dispatcher: DispatcherConfig = Field(default_factory=DispatcherConfig)
     translation: TranslationConfig = Field(default_factory=TranslationConfig)
+    hardsub: HardsubConfig = Field(default_factory=HardsubConfig)
 
     def to_yaml(self, file_path: Path) -> None:
         """Save configuration to YAML file."""
