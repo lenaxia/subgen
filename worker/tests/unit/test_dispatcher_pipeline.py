@@ -479,7 +479,8 @@ class TestHardsubRestartAndFallback:
         """Sparse det-only pre-pass: clean videos (no burned text detected)
         skip the minutes-long OCR pass and go straight to transcription."""
         pipeline, servicer, media, tmp = hardsub_env
-        TestHardsubNativeStage._stub_extract(monkeypatch, [], detection=False)
+        calls = TestHardsubNativeStage._stub_extract(monkeypatch, [], detection=False)
         result = pipeline.run(media, ["en"])
         assert result["success"] is True
         assert len(servicer.transcribe_calls) == 1  # transcription, not OCR
+        assert calls == [], "the gate must prevent extraction entirely"

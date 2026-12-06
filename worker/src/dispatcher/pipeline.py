@@ -127,8 +127,11 @@ class SubtitlePipeline:
             media_path,
             LanguageCode.from_iso_639_1(lang),
             "hardsub",
-            show_subgen=getattr(self.config.subtitle, "show_subgen_in_filename", True),
-            show_model=getattr(self.config.subtitle, "show_model_in_filename", True),
+            # The restart contract (find_hardsub_native) requires the
+            # literal "<stem>.subgen.hardsub.<lang>.srt" form — always
+            # both segments, regardless of the filename cosmetic toggles.
+            show_subgen=True,
+            show_model=True,
             format="srt",
             target_language=lang,
         )

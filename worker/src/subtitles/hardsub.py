@@ -258,10 +258,12 @@ def extract_hardsub_subtitles(
         box_samples: List[Tuple[float, List[str]]] = []
         index = 0
         while True:
-            ok, frame = capture.read()
-            if not ok:
+            if not capture.grab():
                 break
             if index % step == 0:
+                ok, frame = capture.retrieve()
+                if not ok:
+                    break
                 band = frame[y0:y1, x0:x1]
                 boxes = _ocr_band_boxes(engine, band, min_confidence, min_text_length)
                 box_samples.append((index / fps, boxes))
