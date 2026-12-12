@@ -13,6 +13,7 @@ idempotent (skip-if-subtitle-exists), so retries are safe.
 
 import logging
 import os
+import re
 import queue as queue_mod
 import threading
 import time
@@ -343,7 +344,7 @@ class Dispatcher:
         runs per job inside the servicer.
         """
         d = self.config.dispatcher
-        folders = [f.strip() for f in d.transcribe_folders.split("|") if f.strip()]
+        folders = [f.strip() for f in re.split(r"[|,]", d.transcribe_folders) if f.strip()]
         if not folders:
             logger.warning("MONITOR enabled but TRANSCRIBE_FOLDERS is empty")
             return
@@ -366,7 +367,7 @@ class Dispatcher:
 
     def scan(self, folders: Any, recursive: bool = True) -> int:
         if isinstance(folders, str):
-            folders = [f.strip() for f in folders.split("|") if f.strip()]
+            folders = [f.strip() for f in re.split(r"[|,]", folders) if f.strip()]
         limit = self.config.dispatcher.batch_scan_limit
         # BACKFILL=false: only files newer than dispatcher startup are
         # candidates — the pre-existing library is never enqueued.

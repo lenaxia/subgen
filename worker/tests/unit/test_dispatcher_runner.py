@@ -402,3 +402,36 @@ class TestBackfill:
         lib = self._make_library(tmp_path, ["old.mkv"], [])
         d = self._dispatcher_with_start(backfill=False)
         assert d.scan(lib) == 0
+
+
+class TestFolderSeparators:
+    """TRANSCRIBE_FOLDERS accepts both pipe and comma separators — a
+    comma-separated value must never become one literal folder (v0.6.1
+    production bug: the dispatcher scanned nothing)."""
+
+    def test_comma_separated_folders_split(self, tmp_path):
+        import os
+
+        a = tmp_path / "movies"; a.mkdir(); (a / "a.mkv").write_bytes(b"x")
+        b = tmp_path / "tv"; b.mkdir(); (b / "b.mkv").write_bytes(b"x")
+        d = make_dispatcher()
+        d.config.dispatcher.backfill = True
+        queued = d.scan(f"{a},{b}")
+        assert queued == 2
+
+    def test_mixed_separators_split(self, tmp_path):
+        import os
+
+        a = tmp_path / "m2"; a.mkdir(); (a / "a.mkv").write_bytes(b"x")
+        b = tmp_path / "t2"; b.mkdir(); (b / "b.mkv").write_bytes(b"x")
+        c = tmp_path / "n2"; c.mkdir(); (c / "c.mkv").write_bytes(b"x")
+        d = make_dispatcher()
+        d.config.dispatcher.backfill = True
+        assert d.scan(f"{a},{b}|{c}") == 3
+
+    def test_pipe_separated_still_works(self, tmp_path):
+        a = tmp_path / "m3"; a.mkdir(); (a / "a.mkv").write_bytes(b"x")
+        b = tmp_path / "t3"; b.mkdir(); (b / "b.mkv").write_bytes(b"x")
+        d = make_dispatcher()
+        d.config.dispatcher.backfill = True
+        assert d.scan(f"{a}|{b}") == 2
