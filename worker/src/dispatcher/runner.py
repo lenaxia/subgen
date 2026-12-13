@@ -301,6 +301,18 @@ class Dispatcher:
             logger.error("ASR task %s failed: %s", task.id[:12], error)
             self.queue.mark_failed(task, error)
         elif task.attempts < self.max_attempts:
+            # Log the reason on EVERY requeue: the queue's own requeue line
+            # carries only the id/attempt, and retry-path errors that stay
+            # invisible turn every transient failure into a silent cycle
+            # (2026-12-13: tasks requeued in seconds with no traceable
+            # cause burned through their attempts unobserved).
+            logger.warning(
+                "Task %s failed (attempt %d/%d, requeued): %s",
+                task.id[:12],
+                task.attempts,
+                self.max_attempts,
+                error,
+            )
             self.queue.requeue(task)
         else:
             logger.error(
