@@ -22,6 +22,7 @@ from pb import transcription_pb2_grpc
 from transcription.model_manager import ModelManager, ModelConfig
 from transcription.engine import TranscriptionEngine, TranscribeOptions
 from subtitles.skip_checker import SkipChecker, SkipReason
+from dispatcher.heartbeat import Heartbeat
 
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,9 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
     Implements all three RPC methods as defined in the protobuf schema.
     Integrates TranscriptionEngine and ModelManager for actual transcription.
     """
+
+    # Rate limit for the per-segment progress log (seconds).
+    PROGRESS_LOG_INTERVAL_S = 30.0
 
     def __init__(self, config: WorkerSettings):
         """
@@ -66,6 +70,20 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
         self._segments_processed: int = 0
         self._last_progress_timestamp: float = 0
         self._progress_timeout_seconds: int = 300  # 5 minutes without progress = stuck
+        self._last_progress_log_ts: float = 0.0
+
+        # Liveness watchdog (see dispatcher/heartbeat.py): touches arrive from
+        # the transcription progress callback, the pipeline's translation
+        # loop and hardsub OCR, and the dispatcher's worker loop. A process
+        # wedge that freezes all of them exits for a k8s restart instead of
+        # hanging invisibly behind healthy HTTP probes. timeout_s=0 (or a
+        # malformed env value) disables it entirely.
+        try:
+            hb_timeout = float(os.environ.get("HEARTBEAT_TIMEOUT_S", "1800"))
+        except (TypeError, ValueError):
+            hb_timeout = 1800.0
+        self.heartbeat = Heartbeat(timeout_s=hb_timeout)
+        self.heartbeat.start()
 
         # Initialize model manager. unload_on_idle may be absent on older
         # config objects / Mocks (getattr default); a present-but-non-bool
@@ -181,10 +199,26 @@ class TranscriptionServicer(transcription_pb2_grpc.TranscriptionServiceServicer)
         """
         Update progress tracking for the current job.
         Called during transcription as segments are processed.
+
+        Also feeds the liveness watchdog: this callback fires per segment for
+        every live transcription, so it is the heartbeat's primary touch
+        source. Progress is logged at most every PROGRESS_LOG_INTERVAL_S so
+        per-segment calls cannot flood the log.
         """
+        now = time.time()
         with self._progress_lock:
             self._segments_processed = segments_count
-            self._last_progress_timestamp = time.time()
+            self._last_progress_timestamp = now
+            if now - self._last_progress_log_ts >= self.PROGRESS_LOG_INTERVAL_S:
+                self._last_progress_log_ts = now
+                logger.info(
+                    "Transcription progress: job=%s segments=%d",
+                    self._current_job_id,
+                    segments_count,
+                )
+        heartbeat = getattr(self, "heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.touch()
 
     def _start_job_tracking(self, job_id: str) -> None:
         """Initialize progress tracking for a new job."""

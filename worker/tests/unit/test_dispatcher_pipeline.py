@@ -255,7 +255,7 @@ def hardsub_env(tmp_path):
     media.write_bytes(b"\x00" * 16)
     cfg = WorkerSettings(
         whisper=WhisperConfig(model_name="medium"),
-        skip=SkipConfig(),
+        skip=SkipConfig(preferred_audio_languages="eng,jpn,zh-tw"),
         subtitle=SubtitleConfig(),
         dispatcher=DispatcherConfig(),
     )
@@ -484,3 +484,59 @@ class TestHardsubRestartAndFallback:
         assert result["success"] is True
         assert len(servicer.transcribe_calls) == 1  # transcription, not OCR
         assert calls == [], "the gate must prevent extraction entirely"
+
+
+class TestDetectionFallback:
+    """Whisper mislabels music-heavy intros (production: Dark Winds, an
+    English show, detected 'nn' at 0.94 on the 30s sample). Policy: when
+    the first probe's language is NOT a preferred audio language, always
+    re-probe from a mid-file offset — a preferred match wins."""
+
+    def test_nonpreferred_first_probe_reprobed_preferred_wins(self, hardsub_env, monkeypatch):
+        pipeline, servicer, media, tmp = hardsub_env
+        results = [
+            Mock(language_code="nn", confidence=0.94),   # intro: mislabel, high conf
+            Mock(language_code="en", confidence=0.85),   # mid-file: truth
+        ]
+        offsets = []
+        servicer.engine.detect_language = Mock(
+            side_effect=lambda path, length, offset: offsets.append(offset) or results[len(offsets) - 1]
+        )
+        pipeline.translator = MagicMock()
+        pipeline.translator.translate_segments.return_value = [{"start": 0.0, "end": 1.0, "text": "hi"}]
+        pipeline.provider = MagicMock()
+        pipeline.generator = MagicMock()
+        pipeline.generator.generate.return_value = Glossary(terms={})
+
+        result = pipeline.run(media, ["en"])
+
+        assert result["success"] is True
+        assert result["detected_language"] == "en"
+        assert offsets == [0, 600], "second probe must come from a mid-file offset"
+
+    def test_preferred_first_probe_no_reprobe(self, hardsub_env):
+        pipeline, servicer, media, tmp = hardsub_env
+        servicer.engine.detect_language = Mock(return_value=Mock(language_code="en", confidence=0.95))
+        result = pipeline.run(media, ["en"])
+        assert result["success"] is True
+        assert servicer.engine.detect_language.call_count == 1
+
+    def test_legitimate_nonpreferred_kept_when_reprobe_agrees(self, hardsub_env):
+        """A genuinely Norwegian show: re-probe also says nn — keep it."""
+        pipeline, servicer, media, tmp = hardsub_env
+        servicer.engine.detect_language = Mock(
+            side_effect=[Mock(language_code="nn", confidence=0.94), Mock(language_code="nn", confidence=0.91)]
+        )
+        result = pipeline.run(media, ["nn", "en"])
+        assert result["success"] is True
+        assert result["detected_language"] == "nn"
+        assert servicer.engine.detect_language.call_count == 2
+
+    def test_second_probe_failure_keeps_first(self, hardsub_env):
+        pipeline, servicer, media, tmp = hardsub_env
+        servicer.engine.detect_language = Mock(
+            side_effect=[Mock(language_code="nn", confidence=0.94), RuntimeError("offset beyond EOF")]
+        )
+        result = pipeline.run(media, ["nn", "en"])
+        assert result["success"] is True
+        assert result["detected_language"] == "nn"

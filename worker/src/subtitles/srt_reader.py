@@ -161,3 +161,11 @@ def find_hardsub_native(media_path: str) -> Tuple[str, str]:
     except OSError:
         pass
     return "", ""
+
+
+def language_matches(probe: str, configured: str) -> bool:
+    """True when a detected 2-letter code satisfies a configured language
+    entry (which may be 2-letter or ISO-639-2B/2T): 'en' matches both
+    'en' and 'eng'."""
+    probe_codes = _language_codes(probe)
+    return configured.lower().strip() in probe_codes

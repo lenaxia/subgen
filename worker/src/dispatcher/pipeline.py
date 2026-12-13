@@ -24,6 +24,7 @@ from subtitles.srt_reader import (
     Segment,
     find_hardsub_native,
     find_subtitle_for_language,
+    language_matches,
     parse_srt,
 )
 from subtitles.hardsub import HardsubUnavailable, extract_hardsub_subtitles
@@ -68,6 +69,13 @@ class SubtitlePipeline:
             global_dir=self.tconf.glossary_dir if self.tconf else ""
         )
 
+    def _heartbeat_touch(self) -> None:
+        """Feed the servicer's liveness watchdog, if one is attached.
+        Tolerant of test doubles without a heartbeat attribute."""
+        heartbeat = getattr(self.servicer, "heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.touch()
+
     def _maybe_extract_hardsub(self, media_path: str, outcomes: dict) -> Tuple[str, str]:
         """Burned-in subtitle path: OCR the subtitle band and write the
         native SRT from the recovered text. Returns (language, srt_path);
@@ -83,12 +91,14 @@ class SubtitlePipeline:
         from subtitles.writer import LanguageCode
 
         try:
+            self._heartbeat_touch()
             if not hs.has_burned_subtitles(
                 media_path,
                 detect_interval_s=cfg.detect_interval_s,
                 band_start=cfg.band_start,
                 side_margin=cfg.side_margin,
                 detect_min_ratio=cfg.detect_min_ratio,
+                progress_callback=lambda _n: self._heartbeat_touch(),
             ):
                 logger.info(
                     "Detection pre-pass found no burned text; falling back to audio transcription"
@@ -102,6 +112,7 @@ class SubtitlePipeline:
                 min_confidence=cfg.min_confidence,
                 min_text_length=cfg.min_text_length,
                 watermark_ratio=cfg.watermark_ratio,
+                progress_callback=lambda _n: self._heartbeat_touch(),
             )
         except HardsubUnavailable as e:
             logger.warning("Hardsub OCR unavailable, falling back to audio: %s", e)
@@ -152,6 +163,11 @@ class SubtitlePipeline:
 
         outcomes: Dict[str, str] = {}
 
+        def touch() -> None:
+            self._heartbeat_touch()
+
+        touch()
+
         # 0. audio language (best effort — burned-in text can still provide
         # the native language when detection fails)
         native = ""
@@ -165,6 +181,44 @@ class SubtitlePipeline:
                 self.servicer.engine.model = model
             detection = self.servicer.engine.detect_language(media_path, 30, 0)
             native = (detection.language_code or "").lower()
+            # Whisper mislabels music-heavy intros with HIGH confidence
+            # (production: Dark Winds, English -> 'nn' @0.94 on the 30s
+            # sample). When the probe is not a preferred audio language,
+            # always re-probe from a mid-file offset: a preferred match
+            # wins; agreement or another non-preferred keeps the first.
+            preferred = []
+            try:
+                preferred = [
+                    t.lower() for t in self.config.skip.get_preferred_audio_languages()
+                ]
+            except Exception:
+                preferred = []
+            if (
+                native
+                and preferred
+                and not any(language_matches(native, p) for p in preferred)
+            ):
+                try:
+                    second = self.servicer.engine.detect_language(
+                        media_path, 30, 600
+                    )
+                    second_lang = (second.language_code or "").lower()
+                    if second_lang and any(
+                        language_matches(second_lang, p) for p in preferred
+                    ):
+                        logger.info(
+                            "Detection re-probe: %s (intro sample) -> %s "
+                            "(mid-file, preferred); adopting the latter",
+                            native,
+                            second_lang,
+                        )
+                        native = second_lang
+                except Exception as e:
+                    logger.warning(
+                        "Detection re-probe failed (%s); keeping first probe %s",
+                        e,
+                        native,
+                    )
         except Exception as e:
             detection_error = str(e)
 
@@ -177,7 +231,9 @@ class SubtitlePipeline:
         # 1. NATIVE STAGE — precedence: previously OCR'd hardsub native
         # (reuse: the OCR pass is minutes-long) > audio-language subtitle >
         # fresh OCR > transcription.
+        self._heartbeat_touch()
         hs_lang, hs_path = find_hardsub_native(media_path)
+        self._heartbeat_touch()
         if hs_path:
             native, native_sub = hs_lang, hs_path
             outcomes[native] = "exists (hardsub)"
@@ -272,6 +328,7 @@ class SubtitlePipeline:
         # 4. TRANSLATION STAGE per missing target
         any_failed = False
         for target in missing:
+            touch()
             try:
                 if self.provider is None:
                     # No provider: whisper's built-in translate can only

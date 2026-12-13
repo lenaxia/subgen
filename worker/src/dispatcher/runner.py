@@ -116,7 +116,14 @@ class Dispatcher:
 
     def run(self) -> None:
         logger.info("Dispatcher worker loop started")
+        # Liveness watchdog (see dispatcher/heartbeat.py): touch once per
+        # iteration — idle polling (0.2s waits) and dequeue bookkeeping are
+        # then always covered; the long in-process phases touch through the
+        # servicer's progress callback and the pipeline/hardsub callbacks.
+        heartbeat = getattr(self.servicer, "heartbeat", None)
         while not self._stop.is_set():
+            if heartbeat is not None:
+                heartbeat.touch()
             task = None
             try:
                 task = self.queue.dequeue()

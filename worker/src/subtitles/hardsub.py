@@ -13,7 +13,7 @@ environments without the package degrade cleanly (HardsubUnavailable).
 
 import logging
 import re
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from subtitles.srt_reader import Segment
 
@@ -229,12 +229,17 @@ def extract_hardsub_subtitles(
     min_text_length: int = 2,
     watermark_ratio: float = 0.9,
     ocr=None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> List[Segment]:
     """Extract burned-in subtitles as timed segments.
 
     Samples the subtitle band at `sample_fps`, OCRs each band, assembles
     cues and filters watermarks. Raises HardsubUnavailable when the OCR
     engine is missing; ValueError when the video cannot be opened.
+
+    progress_callback (optional) is called with the sampled-frame count as
+    OCR progresses — a full-feature-film pass runs for a long time and
+    callers use it to feed the liveness watchdog.
     """
     try:
         import cv2
@@ -257,6 +262,7 @@ def extract_hardsub_subtitles(
 
         box_samples: List[Tuple[float, List[str]]] = []
         index = 0
+        sampled = 0
         while True:
             if not capture.grab():
                 break
@@ -267,6 +273,14 @@ def extract_hardsub_subtitles(
                 band = frame[y0:y1, x0:x1]
                 boxes = _ocr_band_boxes(engine, band, min_confidence, min_text_length)
                 box_samples.append((index / fps, boxes))
+                sampled += 1
+                if progress_callback is not None:
+                    try:
+                        progress_callback(sampled)
+                    except Exception as e:  # a watchdog touch must never
+                        logger.warning(  # kill the OCR pass
+                            "Hardsub progress callback failed: %s", e
+                        )
             index += 1
     finally:
         capture.release()
@@ -290,6 +304,7 @@ def has_burned_subtitles(
     side_margin: float = 0.05,
     detect_min_ratio: float = 0.1,
     ocr=None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> bool:
     """Sparse text-presence probe: sample every `detect_interval_s` and run
     the (cheap) detection model only — boxes in at least `detect_min_ratio`
@@ -297,7 +312,9 @@ def has_burned_subtitles(
     extraction pass is worth its cost. Clean videos skip it entirely.
 
     Falls back to a full OCR call per probe frame when the engine does not
-    expose its detection stage.
+    expose its detection stage. progress_callback (optional) receives the
+    probe-frame count as the pass advances — callers feed the liveness
+    watchdog with it.
     """
     try:
         import cv2
@@ -337,6 +354,13 @@ def has_burned_subtitles(
                     found = bool(result)
                 if found:
                     hits += 1
+                if progress_callback is not None:
+                    try:
+                        progress_callback(probes)
+                    except Exception as e:  # a watchdog touch must never
+                        logger.warning(  # kill the detection pass
+                            "Hardsub probe callback failed: %s", e
+                        )
             index += 1
     finally:
         capture.release()
