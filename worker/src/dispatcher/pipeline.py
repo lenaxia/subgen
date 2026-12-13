@@ -63,6 +63,7 @@ class SubtitlePipeline:
                 batch_seconds=self.tconf.batch_seconds,
                 max_retranslate=self.tconf.max_retranslate,
                 use_opencc=self.tconf.use_opencc,
+                progress_callback=lambda _n: self._heartbeat_touch(),
             )
             self.generator = GlossaryGenerator(self.provider)
         self.glossary_store = GlossaryStore(

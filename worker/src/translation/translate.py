@@ -9,7 +9,7 @@ Traditional script is guaranteed even if the model slips into simplified.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from translation.glossary import Glossary
 from translation.provider import OpenAICompatibleProvider, ProviderError
@@ -80,11 +80,18 @@ class SegmentTranslator:
         batch_seconds: int = 45,
         max_retranslate: int = 2,
         use_opencc: bool = True,
+        progress_callback: Optional[Callable[[int], None]] = None,
     ):
         self.provider = provider
         self.batch_seconds = batch_seconds
         self.max_retranslate = max_retranslate
         self.use_opencc = use_opencc
+        # Optional per-batch liveness hook: a full-target translation is
+        # dozens of provider calls (45s batches, retries) that can run for
+        # many minutes — callers feed the process watchdog with it so a
+        # slow-but-healthy LLM never reads as a wedge (pipeline passes a
+        # heartbeat touch).
+        self.progress_callback = progress_callback
 
     def translate_segments(
         self,
@@ -98,6 +105,13 @@ class SegmentTranslator:
         translated_all: List[Dict[str, Any]] = []
         for batch in batches:
             translated_all.extend(self._translate_batch(batch, target_lang, glossary))
+            if self.progress_callback is not None:
+                try:
+                    self.progress_callback(len(translated_all))
+                except Exception as e:  # a watchdog touch must never
+                    logger.warning(  # kill the translation pass
+                        "Translation progress callback failed: %s", e
+                    )
         if self.use_opencc and _wants_traditional(target_lang):
             for seg in translated_all:
                 seg["text"] = to_traditional(seg["text"])
