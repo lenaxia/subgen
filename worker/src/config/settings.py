@@ -726,6 +726,25 @@ class TranslationConfig(BaseSettings):
         le=300,
         description="Approximate seconds of subtitle text per translation batch (context windowing)",
     )
+    max_context_tokens: int = Field(
+        default=16384,
+        validation_alias=AliasChoices("TRANSLATION_MAX_CONTEXT_TOKENS"),
+        ge=1024,
+        description=(
+            "Token budget for the WHOLE translation prompt (system + glossary "
+            "+ overlap context + target segments + the expected translation). "
+            "Windows are split automatically to fit; a provider-side "
+            "context-overflow rejection additionally halves the window at "
+            "runtime. Size to the backend model's context window."
+        ),
+    )
+    overlap_segments: int = Field(
+        default=2,
+        validation_alias=AliasChoices("TRANSLATION_OVERLAP_SEGMENTS"),
+        ge=0,
+        le=10,
+        description="Neighbouring segments shown before/after each window as clearly-marked CONTEXT (never translated)",
+    )
     glossary_dir: str = Field(
         default="/config/glossary",
         validation_alias=AliasChoices("GLOSSARY_DIR"),

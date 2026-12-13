@@ -64,6 +64,8 @@ class SubtitlePipeline:
                 max_retranslate=self.tconf.max_retranslate,
                 use_opencc=self.tconf.use_opencc,
                 progress_callback=lambda _n: self._heartbeat_touch(),
+                max_context_tokens=self.tconf.max_context_tokens,
+                overlap_segments=self.tconf.overlap_segments,
             )
             self.generator = GlossaryGenerator(self.provider)
         self.glossary_store = GlossaryStore(

@@ -246,6 +246,142 @@ class TestTraditionalTargeting:
         assert out[0]["text"] == "進入房間"
 
 
+class TestChunkedTranslation:
+    """Overlapping chunks, clear prompt sectioning, token-budget sizing."""
+
+    def _recording_provider(self, replies):
+        """chat() captures (system, user) per call and returns queued JSON."""
+        import json as _json
+
+        class Rec:
+            _strip_code_fence = staticmethod(OpenAICompatibleProvider._strip_code_fence)
+
+            def __init__(self):
+                self.calls = []
+                self.replies = list(replies)
+                self.n = 0
+                self.successes = []
+
+            def chat(self, system, user, expect_json=False, max_retries=2):
+                self.calls.append({"system": system, "user": user})
+                if self.replies:
+                    return self.replies.pop(0)
+                # default: correct count for the targets in the prompt,
+                # uniquely numbered across the whole pass
+                import re as _re
+
+                m = _re.search(r"exactly (\d+) strings", user)
+                n = int(m.group(1)) if m else 1
+                out = [f"t{self.n + i}" for i in range(n)]
+                self.n += n
+                return _json.dumps(out, ensure_ascii=False)
+
+        return Rec()
+
+    def _segments(self, texts):
+        return [
+            {"start": float(i * 10), "end": float(i * 10 + 5), "text": t}
+            for i, t in enumerate(texts)
+        ]
+
+    def test_estimate_tokens_cjk_vs_latin(self):
+        from translation.translate import estimate_tokens
+
+        latin = estimate_tokens("abcdefgh" * 10)  # 80 latin chars ≈ 20 tokens
+        cjk = estimate_tokens("漢字測試" * 10)  # 40 CJK chars ≈ 53 tokens
+        assert 15 <= latin <= 30
+        assert cjk > latin * 1.5  # CJK is far denser per character
+
+    def test_overlap_context_marked_and_not_counted(self):
+        texts = [f"line {i}" for i in range(6)]
+        rec = self._recording_provider([])
+        t = SegmentTranslator(rec, batch_seconds=30, use_opencc=False, overlap_segments=2)
+        out = t.translate_segments(self._segments(texts), "de", Glossary())
+        assert len(out) == len(texts) and all(seg["text"] for seg in out)
+        assert [seg["start"] for seg in out] == [s["start"] for s in self._segments(texts)]
+        assert len(rec.calls) >= 2  # time-windowed into multiple chunks
+        counts = self._target_counts(rec)
+        assert sum(counts) == len(texts)  # every segment translated exactly once
+        for call in rec.calls:
+            u = call["user"]
+            assert "### SEGMENTS TO TRANSLATE" in u
+            assert "Do NOT translate" in u or "Do not translate" in u
+        # chunk 2 carries chunk 1's tail as BEFORE-context
+        second = rec.calls[1]["user"]
+        assert "### CONTEXT BEFORE" in second
+        assert "line 1" in second  # the previous chunk's tail segment
+
+    @staticmethod
+    def _target_counts(rec):
+        import re as _re
+
+        return [
+            int(_re.search(r"exactly (\d+) strings", c["user"]).group(1))
+            for c in rec.calls
+        ]
+
+    def test_token_budget_splits_window(self):
+        from translation.translate import estimate_tokens
+
+        texts = [f"word {i} " + "x" * 200 for i in range(6)]
+        rec = self._recording_provider([])
+        t = SegmentTranslator(
+            rec, batch_seconds=300, use_opencc=False,
+            max_context_tokens=400, overlap_segments=1,
+        )
+        out = t.translate_segments(self._segments(texts), "de", Glossary())
+        assert len(out) == len(texts) and all(seg["text"] for seg in out)
+        # each prompt must fit the budget (incl. the output allowance)
+        for call in rec.calls:
+            assert estimate_tokens(call["system"]) + estimate_tokens(call["user"]) <= 400
+        # the budget forced more, smaller windows than one big batch
+        assert len(rec.calls) >= 3
+        assert sum(self._target_counts(rec)) == len(texts)
+
+    def test_context_overflow_shrinks_and_recovers(self):
+        from translation.translate import ProviderError as _PE
+
+        texts = [f"line {i} " + "y" * 300 for i in range(4)]
+        rec = self._recording_provider([])
+
+        def chat(system, user, expect_json=False, max_retries=2):
+            rec.calls.append({"system": system, "user": user})
+            if len(user) > 900:  # simulate the engine rejecting big prompts
+                raise _PE(
+                    "This model's maximum context length is 4096 tokens, "
+                    "however the prompt is 5200 tokens"
+                )
+            import re as _re
+
+            m = _re.search(r"exactly (\d+) strings", user)
+            n = int(m.group(1)) if m else 1
+            import json as _json
+
+            rec.successes.append(n)
+            out = [f"ok{rec.n + i}" for i in range(n)]
+            rec.n += n
+            return _json.dumps(out, ensure_ascii=False)
+
+        rec.chat = chat
+        t = SegmentTranslator(rec, batch_seconds=300, use_opencc=False, overlap_segments=1)
+        out = t.translate_segments(self._segments(texts), "de", Glossary())
+        assert len(out) == len(texts) and all(seg["text"] for seg in out)
+        # the oversized window was split, not dropped
+        assert any(len(c["user"]) <= 900 for c in rec.calls)
+        # every segment translated exactly once across the shrunken retries
+        assert sum(rec.successes) == len(texts)
+        assert len(rec.calls) > len(rec.successes)  # retries happened
+
+    def test_glossary_covers_context_boundary(self):
+        texts = [f"line {i}" for i in range(4)]
+        g = Glossary(terms={"Xavier": {"de": "Xaver"}})
+        rec = self._recording_provider([])
+        t = SegmentTranslator(rec, batch_seconds=30, use_opencc=False, overlap_segments=2)
+        # "Xavier" only appears in segment 1 — the BEFORE-context of chunk 2
+        t.translate_segments(self._segments(texts[:1] + ["Xavier speaks."] + texts[2:4]), "de", g)
+        assert any('"Xavier" => "Xaver"' in c["user"] for c in rec.calls)
+
+
 class TestProviderRobustness:
     """Fence stripping without a newline after the language tag, and
     segment-count validation with one retranslate on mismatch."""
